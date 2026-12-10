@@ -105,7 +105,8 @@ function applyShareMetadata(
     .replace(
       /<meta\s+name="twitter:image"\s+content="[^"]*"\s*\/?>/i,
       `<meta name="twitter:image" content="${escapeHtmlAttr(imageUrl)}" />`
-    );
+    )
+    .replace(/"url":\s*"\/"/g, `"url": ${JSON.stringify(origin ? `${origin}/` : '/')}`);
 
   let verificationInjected = false;
   if (verificationToken) {
