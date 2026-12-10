@@ -28,7 +28,7 @@ export function TopNav({ inRoom, onNavigateSection, onPrimaryAction }: TopNavPro
           className="cursor-pointer whitespace-nowrap shrink-0 text-left text-2xl font-extrabold tracking-tight text-white transition-colors hover:text-amber-400 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-amber-400"
           style={{ fontFamily: 'var(--font-display)' }}
         >
-          IPL Auction Game
+          PaddleUp · IPL Auction
         </button>
 
         {/* Zone 2: 4 concise single-line navigation links */}

@@ -16,8 +16,8 @@ export default defineConfig(() => {
         includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg'],
         manifest: {
           id: '/',
-          name: 'IPL Auction Game',
-          short_name: 'IPL Auction',
+          name: 'PaddleUp — IPL Auction Game',
+          short_name: 'PaddleUp',
           description:
             'Free browser multiplayer IPL player auction simulator with real-time bidding, RTM cards, and mid-auction trading.',
           theme_color: '#0B111E',

@@ -56,11 +56,11 @@ function applyShareMetadata(
   const snapshot = rawRoom ? roomManager.getSnapshot(rawRoom) : null;
 
   const title = snapshot
-    ? `${snapshot.roomName} (${snapshot.roomCode}) — IPL Auction Game`
-    : 'IPL Auction Game — Live Multiplayer Cricket Auction';
+    ? `${snapshot.roomName} (${snapshot.roomCode}) — PaddleUp IPL Auction`
+    : 'PaddleUp — IPL Auction Game | Live Multiplayer Cricket Auction';
   const description = snapshot
-    ? `Join ${snapshot.roomName} with code ${snapshot.roomCode} (${MODE_CONFIG[snapshot.mode].label} · ${snapshot.totalPoolCount} players · ${formatCrCompact(snapshot.totalPurseCr)} purse).`
-    : 'Free browser multiplayer IPL player auction simulator. Host or join Mini 2027, Mega, or Legends + Mega rooms with live timers, RTM cards, and 10 franchises.';
+    ? `Join ${snapshot.roomName} on PaddleUp with code ${snapshot.roomCode} (${MODE_CONFIG[snapshot.mode].label} · ${snapshot.totalPoolCount} players · ${formatCrCompact(snapshot.totalPurseCr)} purse).`
+    : 'Play PaddleUp, a free browser multiplayer IPL player auction simulator. Host or join Mini 2027, Mega, or Legends + Mega rooms with live timers, RTM cards, and 10 franchises.';
 
   const pageUrl = origin
     ? snapshot
@@ -75,9 +75,6 @@ function applyShareMetadata(
     ? `\n    <link rel="canonical" href="${escapeHtmlAttr(`${origin}/`)}" />`
     : '';
   const verificationToken = process.env.GOOGLE_SITE_VERIFICATION?.trim();
-  const verificationTag = verificationToken
-    ? `\n    <meta name="google-site-verification" content="${escapeHtmlAttr(verificationToken)}" />`
-    : '';
 
   let result = html
     .replace(/<title>.*?<\/title>/i, `<title>${escapeHtmlAttr(title)}</title>`)
@@ -110,7 +107,21 @@ function applyShareMetadata(
       `<meta name="twitter:image" content="${escapeHtmlAttr(imageUrl)}" />`
     );
 
-  const headInjections = `${canonicalTag}${verificationTag}`;
+  let verificationInjected = false;
+  if (verificationToken) {
+    const verificationRegex = /<meta\s+name="google-site-verification"\s+content="[^"]*"\s*\/?>/i;
+    const replacementTag = `<meta name="google-site-verification" content="${escapeHtmlAttr(verificationToken)}" />`;
+    if (verificationRegex.test(result)) {
+      result = result.replace(verificationRegex, replacementTag);
+      verificationInjected = true;
+    }
+  }
+
+  const headInjections = `${canonicalTag}${
+    verificationToken && !verificationInjected
+      ? `\n    <meta name="google-site-verification" content="${escapeHtmlAttr(verificationToken)}" />`
+      : ''
+  }`;
   if (headInjections) {
     result = result.replace(/<\/head>/i, `${headInjections}\n  </head>`);
   }

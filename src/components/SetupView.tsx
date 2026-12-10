@@ -247,7 +247,7 @@ export function SetupView({
           {/* Left Column: Title + Setup Form */}
           <div className="lg:col-span-7">
             <p className="text-xs font-medium tracking-wide text-amber-400">
-              Free Browser Multiplayer · Zero Sign-Ups · Fan-Made Simulator
+              PaddleUp · Free Browser Multiplayer · Zero Sign-Ups
             </p>
             <h1
               className="mt-2 max-w-2xl text-4xl font-extrabold tracking-tight text-white sm:text-5xl"
