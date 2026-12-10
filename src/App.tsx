@@ -1,0 +1,240 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { LiveAuctionView } from './components/LiveAuctionView';
+import { LobbyView } from './components/LobbyView';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { SetupView } from './components/SetupView';
+import { SisterModesModal } from './components/SisterModesModal';
+import { SquadDrawerModal } from './components/SquadDrawerModal';
+import { TopNav, type ActiveNavSection } from './components/TopNav';
+import { useAuctionSocket } from './hooks/useAuctionSocket';
+import { getPoolForMode } from './shared/playerPool';
+import type { AuctionPlayer, FranchiseId } from './shared/types';
+
+const CHAT_BLUR_STORAGE_KEY = 'ipl_chat_blur_swears_v1';
+
+export default function App() {
+  const {
+    connected,
+    publicRooms,
+    room,
+    clientId,
+    error,
+    savedSessions,
+    lastSavedSession,
+    clearSavedNotice,
+    clearError,
+    createRoom,
+    resumeSavedSession,
+    deleteSavedSession,
+    joinRoom,
+    leaveRoom,
+    selectFranchise,
+    toggleCpuFill,
+    setTimerSeconds,
+    updateRoomRules,
+    startAuction,
+    exportSession,
+    placeBid,
+    passPlayer,
+    respondRtm,
+    toggleAcceleratedRound,
+    nominatePlayer,
+    pauseAuction,
+    resumeAuction,
+    settleNow,
+    jumpToNextSet,
+    endAuction,
+    proposeTrade,
+    respondTrade,
+    commentTrade,
+    sendChat,
+  } = useAuctionSocket();
+
+  const [inspectedFranchise, setInspectedFranchise] = useState<FranchiseId | null>(null);
+  const [showDirector, setShowDirector] = useState(false);
+  const [blurSwears, setBlurSwears] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(CHAT_BLUR_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const autostartTriggeredRef = useRef(false);
+
+  const toggleBlurSwears = () => {
+    setBlurSwears((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(CHAT_BLUR_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  // Support ?autostart=1 for automated testability into an active room
+  useEffect(() => {
+    if (!connected || room || autostartTriggeredRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('autostart') === '1') {
+      autostartTriggeredRef.current = true;
+      createRoom({
+        hostName: 'Quick Host',
+        roomName: 'Instant IPL Auction',
+        mode: 'mini_2027',
+        visibility: 'private',
+        franchiseId: 'MI',
+        bidTimerSeconds: 12,
+      });
+    }
+  }, [connected, room, createRoom]);
+
+  const pool = useMemo(() => {
+    if (!room) return [];
+    return getPoolForMode(room.mode);
+  }, [room]);
+
+  const playerById = useMemo(() => {
+    const map = new Map<string, AuctionPlayer>();
+    for (const p of pool) {
+      map.set(p.id, p);
+    }
+    if (room) {
+      for (const fid of Object.keys(room.franchises) as FranchiseId[]) {
+        for (const r of room.franchises[fid].retainedPlayers) {
+          map.set(r.id, r);
+        }
+      }
+    }
+    return map;
+  }, [pool, room]);
+
+  const handleNavigateSection = (section: ActiveNavSection) => {
+    if (section === 'director') {
+      setShowDirector(true);
+      return;
+    }
+    if (section === 'rules') {
+      if (room) {
+        leaveRoom();
+      }
+      setTimeout(() => {
+        document.getElementById('rules-section')?.scrollIntoView({ behavior: 'smooth' });
+      }, 60);
+      return;
+    }
+    if (section === 'setup') {
+      if (room) {
+        leaveRoom();
+      } else {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    }
+  };
+
+  const handlePrimaryAction = () => {
+    if (room) {
+      leaveRoom();
+    } else {
+      const input = document.getElementById('setup-display-name');
+      input?.focus();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0B111E] text-[#F3F5F9]">
+      <TopNav
+        inRoom={Boolean(room)}
+        onNavigateSection={handleNavigateSection}
+        onPrimaryAction={handlePrimaryAction}
+      />
+
+      {!room || !clientId ? (
+        <SetupView
+          connected={connected}
+          publicRooms={publicRooms}
+          savedSessions={savedSessions}
+          serverError={error}
+          onCreateRoom={createRoom}
+          onResumeSession={resumeSavedSession}
+          onDeleteSavedSession={deleteSavedSession}
+          onJoinRoom={joinRoom}
+          onClearError={clearError}
+          onOpenDirector={() => setShowDirector(true)}
+        />
+      ) : room.phase === 'LOBBY' ? (
+        <LobbyView
+          room={room}
+          clientId={clientId}
+          serverError={error}
+          lastSavedSession={lastSavedSession}
+          blurSwears={blurSwears}
+          onToggleBlurSwears={toggleBlurSwears}
+          onSelectFranchise={selectFranchise}
+          onToggleCpuFill={toggleCpuFill}
+          onSetTimer={setTimerSeconds}
+          onUpdateRoomRules={updateRoomRules}
+          onExportSession={exportSession}
+          onClearSavedNotice={clearSavedNotice}
+          onStartAuction={startAuction}
+          onSendChat={sendChat}
+          onInspectFranchise={(fid) => setInspectedFranchise(fid)}
+          onClearError={clearError}
+        />
+      ) : (
+        <LiveAuctionView
+          room={room}
+          clientId={clientId}
+          pool={pool}
+          playerById={playerById}
+          serverError={error}
+          lastSavedSession={lastSavedSession}
+          blurSwears={blurSwears}
+          onToggleBlurSwears={toggleBlurSwears}
+          onPlaceBid={placeBid}
+          onPass={passPlayer}
+          onRespondRtm={respondRtm}
+          onToggleAccelerated={toggleAcceleratedRound}
+          onNominatePlayer={nominatePlayer}
+          onExportSession={exportSession}
+          onClearSavedNotice={clearSavedNotice}
+          onPause={pauseAuction}
+          onResume={resumeAuction}
+          onSettleNow={settleNow}
+          onNextSet={jumpToNextSet}
+          onEndAuction={endAuction}
+          onSelectFranchise={(fid) => selectFranchise(fid)}
+          onProposeTrade={proposeTrade}
+          onRespondTrade={respondTrade}
+          onCommentTrade={commentTrade}
+          onSendChat={sendChat}
+          onInspectFranchise={(fid) => setInspectedFranchise(fid)}
+          onOpenDirector={() => setShowDirector(true)}
+          onClearError={clearError}
+        />
+      )}
+
+      {inspectedFranchise && room && (
+        <SquadDrawerModal
+          franchiseId={inspectedFranchise}
+          franchiseState={room.franchises[inspectedFranchise]}
+          playerById={playerById}
+          onClose={() => setInspectedFranchise(null)}
+        />
+      )}
+
+      {showDirector && (
+        <SisterModesModal
+          room={room}
+          playerById={playerById}
+          onClose={() => setShowDirector(false)}
+        />
+      )}
+
+      <OfflineIndicator />
+    </div>
+  );
+}

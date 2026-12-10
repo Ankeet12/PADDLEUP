@@ -1,0 +1,1618 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeftRight,
+  Check,
+  Download,
+  Eye,
+  FastForward,
+  Gavel,
+  Link2,
+  Pause,
+  Play,
+  Plus,
+  Search,
+  Send,
+  ShieldCheck,
+  SkipForward,
+  Volume2,
+  VolumeX,
+  Zap,
+} from 'lucide-react';
+import {
+  canFranchiseBid,
+  formatCr,
+  getFranchiseSquadSummary,
+  getNextBidIncrement,
+  getRequiredBidAmount,
+  MODE_CONFIG,
+  roundCr,
+} from '../shared/auctionRules';
+import { FRANCHISES, FRANCHISE_MAP } from '../shared/franchises';
+import type {
+  AuctionPlayer,
+  FranchiseId,
+  PlayerRole,
+  RoomSnapshot,
+  RtmAction,
+  SavedAuctionSession,
+} from '../shared/types';
+import { buildRoomInviteUrl } from '../utils/shareLink';
+import { soundFx } from '../utils/soundFx';
+import { FilteredChatText } from './FilteredChatText';
+import { FranchiseCrest } from './FranchiseCrest';
+import { PlayingXIBuilder } from './PlayingXIBuilder';
+import { TradeCenterPanel } from './TradeCenterPanel';
+
+interface LiveAuctionViewProps {
+  room: RoomSnapshot;
+  clientId: string;
+  pool: AuctionPlayer[];
+  playerById: Map<string, AuctionPlayer>;
+  serverError: string | null;
+  lastSavedSession: SavedAuctionSession | null;
+  blurSwears: boolean;
+  onToggleBlurSwears: () => void;
+  onPlaceBid: (customAmountCr?: number) => void;
+  onPass: () => void;
+  onRespondRtm: (action: RtmAction, raiseAmountCr?: number) => void;
+  onToggleAccelerated: (enabled: boolean) => void;
+  onNominatePlayer: (playerId: string) => void;
+  onExportSession: () => void;
+  onClearSavedNotice: () => void;
+  onPause: () => void;
+  onResume: () => void;
+  onSettleNow: () => void;
+  onNextSet: () => void;
+  onEndAuction: () => void;
+  onSelectFranchise: (franchiseId: FranchiseId) => void;
+  onProposeTrade: (params: {
+    toFranchiseId: FranchiseId;
+    offeredPlayerIds: string[];
+    requestedPlayerIds: string[];
+    cashAdjustmentCr?: number;
+    note?: string;
+  }) => void;
+  onRespondTrade: (params: {
+    tradeId: string;
+    decision: 'AGREE' | 'DISAGREE' | 'CANCEL';
+    comment?: string;
+  }) => void;
+  onCommentTrade: (params: { tradeId: string; message: string }) => void;
+  onSendChat: (message: string) => void;
+  onInspectFranchise: (franchiseId: FranchiseId) => void;
+  onOpenDirector: () => void;
+  onClearError: () => void;
+}
+
+type SideTab = 'franchises' | 'pool' | 'trades' | 'feed';
+
+export function LiveAuctionView({
+  room,
+  clientId,
+  pool,
+  playerById,
+  serverError,
+  lastSavedSession,
+  blurSwears,
+  onToggleBlurSwears,
+  onPlaceBid,
+  onPass,
+  onRespondRtm,
+  onToggleAccelerated,
+  onNominatePlayer,
+  onExportSession,
+  onClearSavedNotice,
+  onPause,
+  onResume,
+  onSettleNow,
+  onNextSet,
+  onEndAuction,
+  onSelectFranchise,
+  onProposeTrade,
+  onRespondTrade,
+  onCommentTrade,
+  onSendChat,
+  onInspectFranchise,
+  onOpenDirector,
+  onClearError,
+}: LiveAuctionViewProps) {
+  const [sideTab, setSideTab] = useState<SideTab>('franchises');
+  const [poolSearch, setPoolSearch] = useState('');
+  const [roleFilter, setRoleFilter] = useState<'ALL' | PlayerRole>('ALL');
+  const [setFilter, setSetFilter] = useState<number | 'ALL'>('ALL');
+  const [feedFilter, setFeedFilter] = useState<'all' | 'chat' | 'bids' | 'trades'>('all');
+  const [chatText, setChatText] = useState('');
+  const [muted, setMuted] = useState(soundFx.muted);
+  const [linkCopied, setLinkCopied] = useState(false);
+  const [shareOrigin, setShareOrigin] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/app-info')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { shareOrigin?: string | null } | null) => {
+        if (active && data?.shareOrigin) {
+          setShareOrigin(data.shareOrigin);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const copyLiveInviteLink = () => {
+    const inviteUrl = buildRoomInviteUrl(room.roomCode, shareOrigin);
+    navigator.clipboard?.writeText(inviteUrl).catch(() => {});
+    setLinkCopied(true);
+    setTimeout(() => setLinkCopied(false), 2000);
+  };
+
+  const me = room.participants.find((p) => p.clientId === clientId);
+  const myFranchise = me?.franchiseId ? room.franchises[me.franchiseId] : null;
+  const [xiFranchiseId, setXiFranchiseId] = useState<FranchiseId>(me?.franchiseId ?? 'MI');
+
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const timerLabelRef = useRef<HTMLSpanElement | null>(null);
+  const clockOffsetRef = useRef<number>(0);
+  const prevBidRef = useRef<number | null>(room.currentBidCr);
+  const prevHammerIdRef = useRef<string | null>(null);
+  const prevPhaseRef = useRef<string>(room.phase);
+  const prevAcceleratedRef = useRef<boolean>(room.isAcceleratedRound);
+  const lastTickSecRef = useRef<number | null>(null);
+
+  const isHost = room.hostClientId === clientId;
+  const currentPlayer = room.currentPlayer;
+  const modeCfg = MODE_CONFIG[room.mode];
+  const incomingPendingTradesCount = room.trades.filter(
+    (t) => t.status === 'PENDING' && me?.franchiseId && t.toFranchiseId === me.franchiseId
+  ).length;
+
+  useEffect(() => {
+    if (me?.franchiseId) {
+      setXiFranchiseId(me.franchiseId);
+    }
+  }, [me?.franchiseId]);
+
+  // Track clock offset between client and server
+  useEffect(() => {
+    clockOffsetRef.current = Date.now() - room.serverNowMs;
+  }, [room.serverNowMs]);
+
+  // Trigger Web Audio feedback on bid, RTM, accelerated toggle & hammer transitions
+  useEffect(() => {
+    if (
+      room.currentBidCr !== null &&
+      room.currentBidCr !== prevBidRef.current &&
+      room.phase === 'LIVE'
+    ) {
+      soundFx.playBid();
+      lastTickSecRef.current = null;
+    }
+    prevBidRef.current = room.currentBidCr;
+  }, [room.currentBidCr, room.phase]);
+
+  useEffect(() => {
+    if (room.phase === 'RTM_DECISION' && prevPhaseRef.current !== 'RTM_DECISION') {
+      soundFx.playRtmAlert();
+    }
+    prevPhaseRef.current = room.phase;
+  }, [room.phase]);
+
+  useEffect(() => {
+    if (room.isAcceleratedRound && !prevAcceleratedRef.current) {
+      soundFx.playAcceleratedCue();
+    }
+    prevAcceleratedRef.current = room.isAcceleratedRound;
+  }, [room.isAcceleratedRound]);
+
+  useEffect(() => {
+    if (
+      room.phase === 'HAMMER_RESULT' &&
+      room.lastHammerResult &&
+      room.lastHammerResult.playerId !== prevHammerIdRef.current
+    ) {
+      prevHammerIdRef.current = room.lastHammerResult.playerId;
+      if (room.lastHammerResult.status === 'SOLD') {
+        soundFx.playSold();
+      } else {
+        soundFx.playUnsold();
+      }
+    }
+  }, [room.phase, room.lastHammerResult]);
+
+  // Smooth 60fps progress bar, timer readout & final 3s countdown ticks
+  useEffect(() => {
+    let rafId = 0;
+    const totalMs =
+      room.phase === 'RTM_DECISION'
+        ? 10000
+        : (room.isAcceleratedRound ? Math.min(room.bidTimerSeconds, 8) : room.bidTimerSeconds) *
+          1000;
+
+    const update = () => {
+      let remMs = room.timerRemainingMs;
+      if ((room.phase === 'LIVE' || room.phase === 'RTM_DECISION') && room.timerEndsAtMs !== null) {
+        const estimatedServerNow = Date.now() - clockOffsetRef.current;
+        remMs = Math.max(0, room.timerEndsAtMs - estimatedServerNow);
+      }
+      const ratio = Math.max(0, Math.min(1, remMs / totalMs));
+
+      if (barRef.current) {
+        barRef.current.style.transform = `scaleX(${ratio})`;
+        if (room.phase === 'RTM_DECISION') {
+          barRef.current.style.backgroundColor = '#38BDF8';
+        } else if (remMs <= 3500 && room.phase === 'LIVE') {
+          barRef.current.style.backgroundColor = '#F43F5E';
+        } else if (room.phase === 'PAUSED') {
+          barRef.current.style.backgroundColor = '#64748B';
+        } else {
+          barRef.current.style.backgroundColor = '#F59E0B';
+        }
+      }
+      if (timerLabelRef.current) {
+        timerLabelRef.current.textContent = `${(remMs / 1000).toFixed(1)}s`;
+      }
+
+      if (room.phase === 'LIVE' && remMs <= 3150 && remMs > 200) {
+        const secBucket = Math.ceil(remMs / 1000);
+        if (lastTickSecRef.current !== secBucket) {
+          lastTickSecRef.current = secBucket;
+          soundFx.playTick(secBucket <= 1);
+        }
+      } else if (remMs > 3500) {
+        lastTickSecRef.current = null;
+      }
+
+      if (room.phase === 'LIVE' || room.phase === 'RTM_DECISION') {
+        rafId = requestAnimationFrame(update);
+      }
+    };
+
+    update();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [
+    room.phase,
+    room.timerEndsAtMs,
+    room.timerRemainingMs,
+    room.bidTimerSeconds,
+    room.isAcceleratedRound,
+  ]);
+
+  const soldSet = useMemo(() => new Set(room.soldIds), [room.soldIds]);
+  const unsoldSet = useMemo(() => new Set(room.unsoldIds), [room.unsoldIds]);
+
+  const uniqueSets = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const p of pool) {
+      if (!map.has(p.setNumber)) map.set(p.setNumber, p.setName);
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
+  }, [pool]);
+
+  const filteredPool = useMemo(() => {
+    const q = poolSearch.trim().toLowerCase();
+    return pool.filter((p) => {
+      if (roleFilter !== 'ALL' && p.role !== roleFilter) return false;
+      if (setFilter !== 'ALL' && p.setNumber !== setFilter) return false;
+      if (
+        q &&
+        !p.name.toLowerCase().includes(q) &&
+        !p.country.toLowerCase().includes(q) &&
+        !p.setName.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [pool, poolSearch, roleFilter, setFilter]);
+
+  const mySummary = myFranchise ? getFranchiseSquadSummary(myFranchise, playerById) : null;
+
+  const requiredBidCr = currentPlayer
+    ? getRequiredBidAmount(room.currentBidCr, currentPlayer.basePriceCr)
+    : 0;
+  const nextIncrement =
+    room.currentBidCr !== null ? getNextBidIncrement(room.currentBidCr) : 0;
+
+  const bidCheck =
+    myFranchise && currentPlayer
+      ? canFranchiseBid(
+          myFranchise,
+          currentPlayer,
+          requiredBidCr,
+          room.highestBidderFranchiseId,
+          playerById
+        )
+      : { allowed: false, reason: 'Spectating' };
+
+  const jump50Amount = currentPlayer
+    ? roundCr((room.currentBidCr ?? currentPlayer.basePriceCr) + 0.5)
+    : 0;
+  const jump100Amount = currentPlayer
+    ? roundCr((room.currentBidCr ?? currentPlayer.basePriceCr) + 1.0)
+    : 0;
+
+  const hasPassedCurrent = Boolean(
+    me?.franchiseId && room.passedFranchiseIds.includes(me.franchiseId)
+  );
+
+  const toggleSound = () => {
+    soundFx.muted = !soundFx.muted;
+    setMuted(soundFx.muted);
+    if (!soundFx.muted) {
+      soundFx.unlock();
+    }
+  };
+
+  const handleChatSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatText.trim()) return;
+    onSendChat(chatText);
+    setChatText('');
+  };
+
+  // Completed Summary View + Post-Auction AI Squad Rater & Playing XI Builder
+  if (room.phase === 'COMPLETED') {
+    const topBuys = FRANCHISES.flatMap((f) =>
+      room.franchises[f.id].boughtPlayers.map((rec) => ({
+        franchiseId: f.id,
+        player: playerById.get(rec.playerId),
+        priceCr: rec.priceCr,
+      }))
+    )
+      .filter((x) => Boolean(x.player))
+      .sort((a, b) => b.priceCr - a.priceCr)
+      .slice(0, 6);
+
+    const activeXiFranchiseState = room.franchises[xiFranchiseId];
+    const activeXiRoster: AuctionPlayer[] = [
+      ...activeXiFranchiseState.retainedPlayers,
+      ...activeXiFranchiseState.boughtPlayers
+        .map((r) => playerById.get(r.playerId))
+        .filter((p): p is AuctionPlayer => Boolean(p)),
+    ];
+
+    return (
+      <main className="mx-auto max-w-[1400px] space-y-8 px-4 py-8 sm:px-6">
+        <div className="flex flex-col justify-between gap-4 rounded-xl border border-slate-800 bg-[#131C2E] p-6 sm:flex-row sm:items-center">
+          <div>
+            <p className="text-xs font-semibold text-emerald-400">
+              {modeCfg.label} Complete · Room {room.roomCode}
+            </p>
+            <h1
+              className="mt-1 text-3xl font-extrabold text-white"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              Final Franchise Squads & AI Squad Rater
+            </h1>
+            <p className="mt-1 text-xs text-slate-400">
+              {room.soldIds.length} players sold · {room.unsoldIds.length} unsold across{' '}
+              {room.totalSets} sets. Drag your Best Playing XI + Impact Sub below.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {isHost && (
+              <button
+                type="button"
+                onClick={onExportSession}
+                className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-4 py-2.5 text-xs font-semibold text-slate-200 hover:border-amber-500 hover:text-white"
+              >
+                <Download className="h-3.5 w-3.5 text-amber-400" />
+                Export Final Results
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenDirector}
+              className="cursor-pointer whitespace-nowrap rounded-lg bg-amber-500 px-5 py-2.5 text-sm font-bold text-slate-950 transition-colors hover:bg-amber-400"
+            >
+              Open Full Cricket Director
+            </button>
+          </div>
+        </div>
+
+        {/* Post-Auction Best Playing XI Drag-and-Drop & AI Rating */}
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2
+              className="text-xl font-bold text-white"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              Post-Auction Playing XI Builder & Rating
+            </h2>
+            <div className="grid grid-cols-5 gap-1.5 sm:grid-cols-10">
+              {FRANCHISES.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setXiFranchiseId(f.id)}
+                  className={`cursor-pointer rounded-md border px-2.5 py-1 font-mono text-[11px] font-bold transition-colors ${
+                    xiFranchiseId === f.id
+                      ? 'border-amber-500 bg-amber-500/20 text-amber-300'
+                      : 'border-slate-800 bg-[#131C2E] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {f.shortName}
+                </button>
+              ))}
+            </div>
+          </div>
+          <PlayingXIBuilder franchiseId={xiFranchiseId} roster={activeXiRoster} />
+        </section>
+
+        {topBuys.length > 0 && (
+          <section>
+            <h2
+              className="text-xl font-bold text-white"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              Most Expensive Signings
+            </h2>
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {topBuys.map((item) => (
+                <div
+                  key={item.player!.id}
+                  className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#131C2E] p-4"
+                >
+                  <div className="flex items-center gap-3">
+                    <FranchiseCrest franchiseId={item.franchiseId} size="sm" />
+                    <div>
+                      <div className="text-sm font-bold text-white">{item.player!.name}</div>
+                      <div className="text-xs text-slate-400">
+                        {item.franchiseId} · {item.player!.role} · {item.player!.country}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="font-mono text-sm font-bold tabular-nums text-amber-400">
+                    {formatCr(item.priceCr)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        <section>
+          <h2
+            className="text-xl font-bold text-white"
+            style={{ fontFamily: 'var(--font-display)' }}
+          >
+            All 10 Franchise Rosters
+          </h2>
+          <div className="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-5">
+            {FRANCHISES.map((f) => {
+              const fState = room.franchises[f.id];
+              const summary = getFranchiseSquadSummary(fState, playerById);
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => onInspectFranchise(f.id)}
+                  className="cursor-pointer rounded-xl border border-slate-800 bg-[#131C2E] p-4 text-left transition-colors hover:border-amber-500/70"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <FranchiseCrest franchiseId={f.id} size="sm" />
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-bold text-white">{f.shortName}</div>
+                      <div className="truncate text-[11px] text-slate-400">
+                        {fState.ownerName ?? 'Open'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-3 space-y-1 font-mono text-xs tabular-nums">
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Purse Left</span>
+                      <span className="font-bold text-amber-400">
+                        {formatCr(summary.purseRemainingCr)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Squad</span>
+                      <span className="text-white">
+                        {summary.totalPlayers}/{fState.maxSquad}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Overseas</span>
+                      <span className="text-white">
+                        {summary.overseasCount}/{fState.maxOverseas}
+                      </span>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+  return (
+    <main className="mx-auto max-w-[1400px] px-4 py-5 sm:px-6">
+      {/* Compact Workspace Telemetry & Host Bar */}
+      <div className="flex flex-col justify-between gap-3 rounded-xl border border-slate-800 bg-[#131C2E] px-4 py-3 lg:flex-row lg:items-center">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+          <span className="whitespace-nowrap font-mono font-bold text-amber-400">
+            Room {room.roomCode}
+          </span>
+          <span className="whitespace-nowrap font-semibold text-white">
+            · {modeCfg.label}
+          </span>
+          {currentPlayer && (
+            <span className="whitespace-nowrap text-slate-300 tabular-nums">
+              · Set {currentPlayer.setNumber}/{room.totalSets}: {currentPlayer.setName}
+            </span>
+          )}
+          <span className="whitespace-nowrap font-mono tabular-nums text-slate-400">
+            · Player {Math.min(room.currentPlayerIndex + 1, room.totalPoolCount)}/{room.totalPoolCount}{' '}
+            ({room.soldIds.length} Sold)
+          </span>
+        </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+          {myFranchise && mySummary ? (
+            <div className="flex items-center gap-2.5 rounded-lg border border-slate-700/80 bg-[#0B111E] px-3 py-1.5 text-xs">
+              <FranchiseCrest franchiseId={myFranchise.franchiseId} size="sm" />
+              <div
+                data-testid="my-franchise-telemetry"
+                className="flex items-center gap-2 font-mono tabular-nums"
+              >
+                <span className="font-bold text-amber-400">
+                  {formatCr(mySummary.purseRemainingCr)}
+                </span>
+                <span className="text-slate-500">·</span>
+                <span className="text-slate-200">
+                  {mySummary.totalPlayers}/{myFranchise.maxSquad}
+                </span>
+                <span className="text-slate-500">·</span>
+                <span className="text-slate-300">
+                  {mySummary.overseasCount}/{myFranchise.maxOverseas} OS
+                </span>
+                {room.rtmCardsPerTeam > 0 && (
+                  <>
+                    <span className="text-slate-500">·</span>
+                    <span className="font-bold text-sky-400">
+                      {myFranchise.rtmCardsRemaining} RTM
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          ) : (
+            <span className="rounded-lg border border-slate-700/80 bg-[#0B111E] px-3 py-1.5 text-xs font-medium text-slate-300">
+              Spectating Mode
+            </span>
+          )}
+
+          <button
+            type="button"
+            data-testid="live-open-trades-btn"
+            onClick={() => setSideTab('trades')}
+            title="Open mid-auction player trading desk"
+            className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors ${
+              incomingPendingTradesCount > 0
+                ? 'border-amber-500/80 bg-amber-500/15 text-amber-300'
+                : sideTab === 'trades'
+                ? 'border-amber-500/60 bg-slate-800 text-white'
+                : 'border-slate-700 bg-[#0B111E] text-slate-300 hover:border-amber-500 hover:text-white'
+            }`}
+          >
+            <ArrowLeftRight className="h-3.5 w-3.5 text-amber-400" />
+            <span>
+              Trades{incomingPendingTradesCount > 0 ? ` (${incomingPendingTradesCount})` : ''}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="live-copy-invite-btn"
+            onClick={copyLiveInviteLink}
+            title="Copy direct room invite link"
+            aria-label="Copy direct room invite link"
+            className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-2.5 py-2 text-xs font-semibold text-slate-300 transition-colors hover:border-amber-500 hover:text-white"
+          >
+            {linkCopied ? (
+              <Check className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <Link2 className="h-3.5 w-3.5 text-amber-400" />
+            )}
+            <span>{linkCopied ? 'Copied' : 'Invite'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleSound}
+            aria-label={muted ? 'Unmute auction sounds' : 'Mute auction sounds'}
+            className="cursor-pointer rounded-lg border border-slate-700 bg-[#0B111E] p-2 text-slate-300 transition-colors hover:text-white"
+          >
+            {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+          </button>
+
+          {isHost && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="toggle-accelerated-btn"
+                onClick={() => {
+                  soundFx.unlock();
+                  onToggleAccelerated(!room.isAcceleratedRound);
+                }}
+                title="Toggle Accelerated Round & player nominations"
+                className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  room.isAcceleratedRound
+                    ? 'border-amber-500 bg-amber-500/20 text-amber-300'
+                    : 'border-slate-700 bg-[#0B111E] text-slate-200 hover:text-white'
+                }`}
+              >
+                <Zap className="h-3.5 w-3.5" />
+                {room.isAcceleratedRound ? 'Accelerated On' : 'Accelerate'}
+              </button>
+
+              {room.phase === 'PAUSED' ? (
+                <button
+                  type="button"
+                  onClick={onResume}
+                  className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Resume
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onPause}
+                  className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white"
+                >
+                  <Pause className="h-3.5 w-3.5" />
+                  Pause
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onSettleNow}
+                title="Settle current player immediately"
+                className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white"
+              >
+                <Gavel className="h-3.5 w-3.5" />
+                Hammer
+              </button>
+              <button
+                type="button"
+                onClick={onNextSet}
+                title="Skip remaining players in current set"
+                className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white"
+              >
+                <FastForward className="h-3.5 w-3.5" />
+                Next Set
+              </button>
+              <button
+                type="button"
+                data-testid="save-export-btn"
+                onClick={onExportSession}
+                title="Pause & export saved session file"
+                className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-amber-500 hover:text-white"
+              >
+                <Download className="h-3.5 w-3.5 text-amber-400" />
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={onEndAuction}
+                className="cursor-pointer whitespace-nowrap rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-900/60"
+              >
+                End
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {lastSavedSession && (
+        <div className="mt-4 flex items-center justify-between rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-4 py-2.5 text-xs text-emerald-200">
+          <span>
+            Auction saved & exported (ipl-auction-{lastSavedSession.sourceRoomCode}.json). You
+            can resume later from the home screen.
+          </span>
+          <button
+            type="button"
+            onClick={onClearSavedNotice}
+            className="cursor-pointer font-semibold text-emerald-300 hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {serverError && (
+        <div
+          role="alert"
+          className="mt-4 flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-950/60 px-4 py-2.5 text-xs text-rose-200"
+        >
+          <span>{serverError}</span>
+          <button
+            type="button"
+            onClick={onClearError}
+            className="cursor-pointer font-semibold text-rose-300 hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Main 12-Col Auction War Room */}
+      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Center Auction Block (7 cols) */}
+        <div className="lg:col-span-7 space-y-5">
+          {currentPlayer && (
+            <section className="relative overflow-hidden rounded-xl border border-slate-800 bg-[#131C2E] p-6">
+              {/* Countdown Progress Bar */}
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-400">
+                  {room.phase === 'PAUSED'
+                    ? 'Auction Paused'
+                    : room.phase === 'RTM_DECISION'
+                    ? 'Right to Match (RTM) Clock'
+                    : room.phase === 'HAMMER_RESULT'
+                    ? 'Hammer Dropped'
+                    : room.isAcceleratedRound
+                    ? 'Accelerated Bidding Clock'
+                    : 'Live Bidding Clock'}
+                </span>
+                <span
+                  ref={timerLabelRef}
+                  data-testid="auction-timer"
+                  className="font-mono text-sm font-bold tabular-nums text-amber-400"
+                >
+                  {(room.timerRemainingMs / 1000).toFixed(1)}s
+                </span>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  ref={barRef}
+                  className="h-full w-full origin-left bg-amber-500 transition-colors duration-150"
+                  style={{ transform: 'scaleX(1)' }}
+                />
+              </div>
+
+              {/* Player Identity & Cricket Profile */}
+              <div className="mt-6 flex flex-col justify-between gap-6 sm:flex-row sm:items-start">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                    <span className="font-bold text-amber-400">
+                      Set {currentPlayer.setNumber} · {currentPlayer.setName}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {currentPlayer.isOverseas ? `Overseas (${currentPlayer.country})` : 'India'}
+                    </span>
+                    {currentPlayer.formerFranchiseId && room.rtmCardsPerTeam > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-semibold text-sky-400">
+                          Former {currentPlayer.formerFranchiseId} (RTM Eligible)
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  <h1
+                    className="mt-2 text-4xl font-extrabold tracking-tight text-white sm:text-5xl"
+                    style={{ fontFamily: 'var(--font-display)' }}
+                  >
+                    {currentPlayer.name}
+                  </h1>
+
+                  <p className="mt-2 text-sm font-medium text-slate-300">
+                    {currentPlayer.roleTag ? `${currentPlayer.roleTag} · ` : ''}
+                    {currentPlayer.battingStyle} · {currentPlayer.bowlingStyle}
+                  </p>
+
+                  {/* Concise Career IPL Stats & Role Metrics */}
+                  <div className="mt-4 grid grid-cols-2 gap-4 border-t border-slate-800/80 pt-4 text-xs sm:grid-cols-4">
+                    <div>
+                      <div className="text-slate-400">Base Price</div>
+                      <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-white">
+                        {formatCr(currentPlayer.basePriceCr)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">IPL Caps</div>
+                      <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-white">
+                        {currentPlayer.iplCaps} ({currentPlayer.age}y)
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">Bat Position</div>
+                      <div className="mt-0.5 font-mono text-sm font-bold text-white">
+                        {currentPlayer.battingPosition ?? currentPlayer.role}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">
+                        {currentPlayer.role === 'BOWL' ? 'Economy' : 'Strike Rate'}
+                      </div>
+                      <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-amber-400">
+                        {currentPlayer.role === 'BOWL'
+                          ? `${currentPlayer.economy?.toFixed(2) ?? '7.90'} Econ`
+                          : `${currentPlayer.strikeRate?.toFixed(1) ?? '138.0'} SR`}
+                      </div>
+                    </div>
+                  </div>
+                  <p className="mt-3 font-mono text-xs text-slate-300">
+                    {currentPlayer.statsSummary}
+                  </p>
+                </div>
+
+                {/* Live Bid Box */}
+                <div className="min-w-[230px] rounded-xl border border-slate-700/80 bg-[#0B111E] p-5 text-center sm:text-right">
+                  <div className="text-xs font-medium text-slate-400">
+                    {room.phase === 'RTM_DECISION' && room.rtmState
+                      ? 'RTM Valuation On Table'
+                      : room.currentBidCr === null
+                      ? 'Opening Bid At Base'
+                      : 'Current Highest Bid'}
+                  </div>
+                  <div
+                    data-testid="current-bid-amount"
+                    className="mt-1 font-mono text-4xl font-extrabold tabular-nums text-amber-400"
+                  >
+                    {formatCr(
+                      room.phase === 'RTM_DECISION' && room.rtmState
+                        ? room.rtmState.currentBidCr
+                        : room.currentBidCr ?? currentPlayer.basePriceCr
+                    )}
+                  </div>
+
+                  {room.highestBidderFranchiseId ? (
+                    <div className="mt-3 flex items-center justify-center gap-2.5 sm:justify-end">
+                      <FranchiseCrest franchiseId={room.highestBidderFranchiseId} size="sm" />
+                      <div className="text-left">
+                        <div className="text-xs font-bold text-white">
+                          {FRANCHISE_MAP[room.highestBidderFranchiseId].name}
+                        </div>
+                        <div className="text-[11px] text-emerald-400">
+                          {room.franchises[room.highestBidderFranchiseId].ownerName ?? 'Owner'}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-3 text-xs text-slate-500">No bids placed yet</div>
+                  )}
+                </div>
+              </div>
+
+              {/* RTM Showdown Decision Deck */}
+              {room.phase === 'RTM_DECISION' && room.rtmState && (
+                <div
+                  data-testid="rtm-decision-card"
+                  className="mt-6 rounded-xl border border-sky-500/60 bg-sky-950/30 p-5"
+                >
+                  <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                    <div className="flex items-center gap-3">
+                      <ShieldCheck className="h-6 w-6 shrink-0 text-sky-400" />
+                      <div>
+                        <div
+                          className="text-lg font-extrabold text-white"
+                          style={{ fontFamily: 'var(--font-display)' }}
+                        >
+                          Right to Match (RTM) Showdown — {room.rtmState.playerName}
+                        </div>
+                        <p className="text-xs text-slate-300">
+                          {room.rtmState.step === 'ASK_RTM' &&
+                            `${FRANCHISE_MAP[room.rtmState.formerFranchiseId].name} can play an RTM card to match ${formatCr(room.rtmState.currentBidCr)} (${room.franchises[room.rtmState.formerFranchiseId].rtmCardsRemaining} left).`}
+                          {room.rtmState.step === 'COUNTER_RAISE' &&
+                            `${FRANCHISE_MAP[room.rtmState.formerFranchiseId].shortName} invoked RTM! ${FRANCHISE_MAP[room.rtmState.highestBidderFranchiseId].name} gets one counter-raise.`}
+                          {room.rtmState.step === 'FINAL_MATCH' &&
+                            `${FRANCHISE_MAP[room.rtmState.highestBidderFranchiseId].shortName} raised to ${formatCr(room.rtmState.currentBidCr)}. ${FRANCHISE_MAP[room.rtmState.formerFranchiseId].name} can match or fold.`}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Interactive RTM Buttons */}
+                  {(() => {
+                    const rtm = room.rtmState!;
+                    const myFid = myFranchise?.franchiseId;
+                    if (rtm.step === 'ASK_RTM' && myFid === rtm.formerFranchiseId) {
+                      return (
+                        <div className="mt-4 flex flex-wrap gap-2.5">
+                          <button
+                            type="button"
+                            data-testid="rtm-use-btn"
+                            onClick={() => {
+                              soundFx.unlock();
+                              onRespondRtm('USE_RTM');
+                            }}
+                            className="cursor-pointer whitespace-nowrap rounded-lg bg-sky-400 px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-sky-300"
+                          >
+                            Use RTM Card · Match {formatCr(rtm.currentBidCr)}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="rtm-decline-btn"
+                            onClick={() => onRespondRtm('DECLINE_RTM')}
+                            className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-4 py-2.5 text-xs font-semibold text-slate-200 hover:border-slate-500"
+                          >
+                            Decline RTM
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    if (rtm.step === 'COUNTER_RAISE' && myFid === rtm.highestBidderFranchiseId) {
+                      const nextRaise = getRequiredBidAmount(
+                        rtm.currentBidCr,
+                        currentPlayer.basePriceCr
+                      );
+                      const bigRaise = roundCr(rtm.currentBidCr + 1.0);
+                      return (
+                        <div className="mt-4 flex flex-wrap gap-2.5">
+                          <button
+                            type="button"
+                            data-testid="rtm-raise-btn"
+                            onClick={() => {
+                              soundFx.unlock();
+                              onRespondRtm('RAISE_BID', nextRaise);
+                            }}
+                            className="cursor-pointer whitespace-nowrap rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-amber-400"
+                          >
+                            Raise Bid · {formatCr(nextRaise)}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              soundFx.unlock();
+                              onRespondRtm('RAISE_BID', bigRaise);
+                            }}
+                            className="cursor-pointer whitespace-nowrap rounded-lg border border-amber-500/60 bg-[#0B111E] px-4 py-2.5 font-mono text-xs font-bold text-amber-300 hover:bg-amber-500/15"
+                          >
+                            Jump +₹1 Cr · {formatCr(bigRaise)}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="rtm-keep-btn"
+                            onClick={() => onRespondRtm('KEEP_BID')}
+                            className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-4 py-2.5 text-xs font-semibold text-slate-200 hover:border-slate-500"
+                          >
+                            Keep {formatCr(rtm.currentBidCr)} (Concede RTM)
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    if (rtm.step === 'FINAL_MATCH' && myFid === rtm.formerFranchiseId) {
+                      return (
+                        <div className="mt-4 flex flex-wrap gap-2.5">
+                          <button
+                            type="button"
+                            data-testid="rtm-match-final-btn"
+                            onClick={() => {
+                              soundFx.unlock();
+                              onRespondRtm('MATCH_RTM');
+                            }}
+                            className="cursor-pointer whitespace-nowrap rounded-lg bg-emerald-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
+                          >
+                            Match Final Price · {formatCr(rtm.currentBidCr)}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="rtm-fold-btn"
+                            onClick={() => onRespondRtm('DECLINE_MATCH')}
+                            className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-4 py-2.5 text-xs font-semibold text-slate-200 hover:border-slate-500"
+                          >
+                            Fold & Save RTM Card
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    const waitingFid =
+                      rtm.step === 'COUNTER_RAISE'
+                        ? rtm.highestBidderFranchiseId
+                        : rtm.formerFranchiseId;
+                    return (
+                      <p className="mt-3 text-xs font-medium text-sky-300">
+                        Waiting for {FRANCHISE_MAP[waitingFid].name} owner decision...
+                      </p>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {/* Hammer Overlay Banner */}
+              {room.phase === 'HAMMER_RESULT' && room.lastHammerResult && (
+                <div
+                  className={`mt-6 flex items-center justify-between rounded-lg border px-5 py-4 ${
+                    room.lastHammerResult.status === 'SOLD'
+                      ? 'border-emerald-500/60 bg-emerald-950/60'
+                      : 'border-slate-700 bg-slate-900/90'
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    {room.lastHammerResult.franchiseId && (
+                      <FranchiseCrest franchiseId={room.lastHammerResult.franchiseId} size="md" />
+                    )}
+                    <div>
+                      <div
+                        className={`text-xl font-extrabold tracking-wide ${
+                          room.lastHammerResult.status === 'SOLD'
+                            ? 'text-emerald-300'
+                            : 'text-slate-300'
+                        }`}
+                        style={{ fontFamily: 'var(--font-display)' }}
+                      >
+                        {room.lastHammerResult.status === 'SOLD'
+                          ? `${room.lastHammerResult.rtmUsed ? 'RTM MATCHED BY ' : 'SOLD TO '}${FRANCHISE_MAP[room.lastHammerResult.franchiseId!].name.toUpperCase()}`
+                          : 'UNSOLD'}
+                      </div>
+                      <div className="text-xs text-slate-300">
+                        {room.lastHammerResult.status === 'SOLD'
+                          ? `${room.lastHammerResult.playerName} acquired for ${formatCr(
+                              room.lastHammerResult.priceCr!
+                            )}`
+                          : `${room.lastHammerResult.playerName} passed without a bid`}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-xs text-slate-400">Next player coming up...</span>
+                </div>
+              )}
+
+              {/* Bidding Action Deck */}
+              {room.phase !== 'HAMMER_RESULT' && room.phase !== 'RTM_DECISION' && (
+                <div className="mt-6 border-t border-slate-800 pt-5">
+                  {myFranchise ? (
+                    <div className="space-y-3">
+                      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                        <button
+                          type="button"
+                          data-testid="primary-bid-btn"
+                          disabled={!bidCheck.allowed || room.phase !== 'LIVE'}
+                          onClick={() => {
+                            soundFx.unlock();
+                            onPlaceBid();
+                          }}
+                          className="flex flex-1 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-amber-500 px-5 py-3.5 text-sm font-extrabold text-slate-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+                        >
+                          <Gavel className="h-4 w-4" />
+                          {room.highestBidderFranchiseId === myFranchise.franchiseId
+                            ? 'Leading Bid'
+                            : room.currentBidCr === null
+                            ? `Open Bid · ${formatCr(requiredBidCr)}`
+                            : `Place Bid · ${formatCr(requiredBidCr)} (+${formatCr(nextIncrement)})`}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={
+                            room.phase !== 'LIVE' ||
+                            !canFranchiseBid(
+                              myFranchise,
+                              currentPlayer,
+                              jump50Amount,
+                              room.highestBidderFranchiseId,
+                              playerById
+                            ).allowed
+                          }
+                          onClick={() => {
+                            soundFx.unlock();
+                            onPlaceBid(jump50Amount);
+                          }}
+                          className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-4 py-3.5 font-mono text-xs font-bold tabular-nums text-slate-200 transition-colors hover:border-amber-500 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          Jump {formatCr(jump50Amount)}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={
+                            room.phase !== 'LIVE' ||
+                            !canFranchiseBid(
+                              myFranchise,
+                              currentPlayer,
+                              jump100Amount,
+                              room.highestBidderFranchiseId,
+                              playerById
+                            ).allowed
+                          }
+                          onClick={() => {
+                            soundFx.unlock();
+                            onPlaceBid(jump100Amount);
+                          }}
+                          className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-4 py-3.5 font-mono text-xs font-bold tabular-nums text-slate-200 transition-colors hover:border-amber-500 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          Jump {formatCr(jump100Amount)}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={
+                            room.phase !== 'LIVE' ||
+                            room.highestBidderFranchiseId === myFranchise.franchiseId ||
+                            hasPassedCurrent
+                          }
+                          onClick={onPass}
+                          className="inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-4 py-3.5 text-xs font-semibold text-slate-300 transition-colors hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <SkipForward className="h-3.5 w-3.5" />
+                          {hasPassedCurrent ? 'Passed' : 'Pass'}
+                        </button>
+                      </div>
+
+                      {!bidCheck.allowed && bidCheck.reason && (
+                        <p className="text-xs text-slate-400">{bidCheck.reason}</p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-col justify-between gap-3 rounded-lg border border-slate-800 bg-[#0B111E] p-4 sm:flex-row sm:items-center">
+                      <p className="text-xs text-slate-300">
+                        You are spectating. Claim any open franchise in the Franchises tab to join
+                        bidding live.
+                      </p>
+                      {FRANCHISES.some((f) => !room.franchises[f.id].ownerClientId) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const open = FRANCHISES.find((f) => !room.franchises[f.id].ownerClientId);
+                            if (open) onSelectFranchise(open.id);
+                          }}
+                          className="cursor-pointer whitespace-nowrap rounded-md bg-amber-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400"
+                        >
+                          Claim Open Team
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Accelerated Nominations Strip */}
+          {(room.isAcceleratedRound || room.acceleratedQueue.length > 0) && (
+            <section
+              data-testid="accelerated-strip"
+              className="rounded-xl border border-amber-500/40 bg-[#131C2E] p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-400">
+                  <Zap className="h-3.5 w-3.5" />
+                  Accelerated Nomination Queue ({room.acceleratedQueue.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSideTab('pool')}
+                  className="cursor-pointer text-xs font-semibold text-amber-300 hover:text-white"
+                >
+                  Browse Pool to Nominate →
+                </button>
+              </div>
+              {room.acceleratedQueue.length > 0 ? (
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  {room.acceleratedQueue.map((pid, idx) => {
+                    const p = playerById.get(pid);
+                    if (!p) return null;
+                    return (
+                      <span
+                        key={pid}
+                        className="rounded-md border border-slate-700 bg-[#0B111E] px-2.5 py-1 font-mono text-[11px] text-slate-200"
+                      >
+                        {idx + 1}. {p.name} ({formatCr(p.basePriceCr)})
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="mt-1.5 text-[11px] text-slate-400">
+                  No players nominated yet. Open the Player Pool tab and click Nominate on any
+                  upcoming or unsold player.
+                </p>
+              )}
+            </section>
+          )}
+
+          {/* Upcoming Players Queue Strip */}
+          <section className="rounded-xl border border-slate-800 bg-[#131C2E] p-4">
+            <h2 className="text-xs font-bold tracking-wide text-slate-400">Up Next in Set</h2>
+            <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {pool.slice(room.currentPlayerIndex + 1, room.currentPlayerIndex + 4).map((p) => (
+                <div
+                  key={p.id}
+                  className="rounded-lg border border-slate-800 bg-[#0B111E]/70 px-3.5 py-2.5"
+                >
+                  <div className="truncate text-xs font-bold text-white">{p.name}</div>
+                  <div className="mt-0.5 flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      {p.role} · {p.isOverseas ? p.country : 'IND'}
+                    </span>
+                    <span className="font-mono font-semibold tabular-nums text-amber-400">
+                      {formatCr(p.basePriceCr)}
+                    </span>
+                  </div>
+                </div>
+              ))}
+              {room.currentPlayerIndex + 1 >= pool.length && (
+                <div className="col-span-3 text-xs text-slate-400">
+                  Final player of the auction pool!
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+
+        {/* Right Side Panel (5 cols): Franchises / Pool / Trades / Feed */}
+        <aside className="lg:col-span-5 flex flex-col rounded-xl border border-slate-800 bg-[#131C2E]">
+          {/* Segmented Tab Controls */}
+          <div className="grid grid-cols-4 gap-1 border-b border-slate-800 p-2">
+            <button
+              type="button"
+              onClick={() => setSideTab('franchises')}
+              className={`cursor-pointer whitespace-nowrap rounded-lg py-2 text-xs font-bold transition-colors ${
+                sideTab === 'franchises'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Teams (10)
+            </button>
+            <button
+              type="button"
+              onClick={() => setSideTab('pool')}
+              className={`cursor-pointer whitespace-nowrap rounded-lg py-2 text-xs font-bold transition-colors ${
+                sideTab === 'pool'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Pool ({pool.length})
+            </button>
+            <button
+              type="button"
+              data-testid="side-tab-trades"
+              onClick={() => setSideTab('trades')}
+              className={`cursor-pointer whitespace-nowrap rounded-lg py-2 text-xs font-bold transition-colors ${
+                sideTab === 'trades'
+                  ? 'bg-slate-800 text-white'
+                  : incomingPendingTradesCount > 0
+                  ? 'text-amber-400 hover:text-amber-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Trades
+              {incomingPendingTradesCount > 0
+                ? ` (${incomingPendingTradesCount})`
+                : room.trades.length > 0
+                ? ` (${room.trades.length})`
+                : ''}
+            </button>
+            <button
+              type="button"
+              data-testid="side-tab-feed"
+              onClick={() => setSideTab('feed')}
+              className={`cursor-pointer whitespace-nowrap rounded-lg py-2 text-xs font-bold transition-colors ${
+                sideTab === 'feed'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Log & Chat
+            </button>
+          </div>
+
+          <div className="flex-1 p-4">
+            {sideTab === 'franchises' && (
+              <div className="space-y-1.5">
+                {FRANCHISES.map((f) => {
+                  const fState = room.franchises[f.id];
+                  const summary = getFranchiseSquadSummary(fState, playerById);
+                  const isLeading = room.highestBidderFranchiseId === f.id;
+                  const isMine = me?.franchiseId === f.id;
+
+                  return (
+                    <div
+                      key={f.id}
+                      className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2 transition-colors ${
+                        isLeading
+                          ? 'border-emerald-500/80 bg-emerald-950/30'
+                          : isMine
+                          ? 'border-amber-500/70 bg-amber-500/10'
+                          : 'border-slate-800 bg-[#0B111E]/70'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onInspectFranchise(f.id)}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left"
+                      >
+                        <FranchiseCrest franchiseId={f.id} size="sm" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-xs font-bold text-white">
+                              {f.shortName}
+                            </span>
+                            <span className="truncate text-[11px] text-slate-400">
+                              {fState.ownerName ? `· ${fState.ownerName}` : '· Open'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-400">
+                            Squad {summary.totalPlayers}/{fState.maxSquad} · OS{' '}
+                            {summary.overseasCount}/{fState.maxOverseas}
+                            {room.rtmCardsPerTeam > 0 ? ` · ${fState.rtmCardsRemaining} RTM` : ''}
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="font-mono text-xs font-bold tabular-nums text-amber-400">
+                          {formatCr(summary.purseRemainingCr)}
+                        </span>
+                        {!fState.ownerClientId && !me?.franchiseId && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectFranchise(f.id)}
+                            className="cursor-pointer rounded bg-slate-800 px-2 py-1 text-[11px] font-semibold text-white hover:bg-amber-500 hover:text-slate-950"
+                          >
+                            Claim
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {sideTab === 'pool' && (
+              <div className="space-y-3">
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <div className="relative flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
+                    <input
+                      type="text"
+                      value={poolSearch}
+                      onChange={(e) => setPoolSearch(e.target.value)}
+                      placeholder="Search player, country, or set..."
+                      aria-label="Search player pool"
+                      className="w-full rounded-lg border border-slate-700 bg-[#0B111E] py-2 pl-8 pr-3 text-xs text-white placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+                  <select
+                    aria-label="Filter by set"
+                    value={setFilter}
+                    onChange={(e) =>
+                      setSetFilter(e.target.value === 'ALL' ? 'ALL' : Number(e.target.value))
+                    }
+                    className="rounded-lg border border-slate-700 bg-[#0B111E] px-2.5 py-2 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                  >
+                    <option value="ALL">All {uniqueSets.length} Sets</option>
+                    {uniqueSets.map(([num, name]) => (
+                      <option key={num} value={num}>
+                        Set {num}: {name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-1 rounded-lg bg-[#0B111E] p-1">
+                  {(['ALL', 'BAT', 'BOWL', 'AR', 'WK'] as const).map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setRoleFilter(r)}
+                      className={`flex-1 cursor-pointer rounded-md py-1.5 text-[11px] font-bold transition-colors ${
+                        roleFilter === r
+                          ? 'bg-slate-800 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="max-h-[430px] divide-y divide-slate-800/80 overflow-y-auto rounded-lg border border-slate-800 bg-[#0B111E]/70">
+                  {filteredPool.slice(0, 120).map((p) => {
+                    const isCurrent = currentPlayer?.id === p.id;
+                    const isSold = soldSet.has(p.id);
+                    const isUnsold = unsoldSet.has(p.id);
+                    const isQueued = room.acceleratedQueue.includes(p.id);
+                    const canNominate =
+                      !isCurrent &&
+                      !isSold &&
+                      !isQueued &&
+                      ((room.isAcceleratedRound && !me?.isSpectator) || isHost);
+
+                    return (
+                      <div
+                        key={p.id}
+                        className={`flex items-center justify-between gap-2 px-3 py-2 text-xs ${
+                          isCurrent ? 'bg-amber-500/15' : ''
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-white">{p.name}</div>
+                          <div className="truncate text-[11px] text-slate-400">
+                            Set {p.setNumber} · {p.role} · {p.country}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2.5">
+                          <div className="text-right font-mono tabular-nums">
+                            <div className="text-[11px] font-bold text-amber-400">
+                              {formatCr(p.basePriceCr)}
+                            </div>
+                            <div className="text-[10px] font-semibold">
+                              {isCurrent ? (
+                                <span className="text-amber-300">On Block</span>
+                              ) : isQueued ? (
+                                <span className="text-sky-400">Queued</span>
+                              ) : isSold ? (
+                                <span className="text-emerald-400">Sold</span>
+                              ) : isUnsold ? (
+                                <span className="text-slate-500">Unsold</span>
+                              ) : (
+                                <span className="text-slate-400">Upcoming</span>
+                              )}
+                            </div>
+                          </div>
+
+                          {canNominate && (
+                            <button
+                              type="button"
+                              onClick={() => onNominatePlayer(p.id)}
+                              title="Nominate player into Accelerated Queue"
+                              className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded border border-amber-500/60 bg-amber-500/10 px-2 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-500 hover:text-slate-950"
+                            >
+                              <Plus className="h-3 w-3" />
+                              Nominate
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {filteredPool.length > 120 && (
+                    <div className="px-3 py-2 text-center text-[11px] text-slate-500">
+                      Showing first 120 of {filteredPool.length} matching players — refine search or
+                      set filter.
+                    </div>
+                  )}
+                  {filteredPool.length === 0 && (
+                    <div className="p-6 text-center text-xs text-slate-400">
+                      No players match your filter.
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {sideTab === 'trades' && (
+              <TradeCenterPanel
+                room={room}
+                myFranchiseId={me?.franchiseId ?? null}
+                playerById={playerById}
+                blurSwears={blurSwears}
+                onProposeTrade={onProposeTrade}
+                onRespondTrade={onRespondTrade}
+                onCommentTrade={onCommentTrade}
+              />
+            )}
+
+            {sideTab === 'feed' && (
+              <div className="flex h-[515px] flex-col justify-between gap-2.5">
+                {/* Chat & Log Filters */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex rounded-md border border-slate-800 bg-[#0B111E] p-0.5 text-[11px] font-semibold">
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'chat', label: 'Chat' },
+                        { id: 'bids', label: 'Bids' },
+                        { id: 'trades', label: 'Trades' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`chat-filter-${opt.id}`}
+                        onClick={() => setFeedFilter(opt.id)}
+                        className={`cursor-pointer rounded px-2 py-0.5 transition-colors ${
+                          feedFilter === opt.id
+                            ? 'bg-slate-800 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="live-chat-blur-toggle"
+                    onClick={onToggleBlurSwears}
+                    aria-pressed={blurSwears}
+                    title="Toggle blurring swear words in chat"
+                    className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors ${
+                      blurSwears
+                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                        : 'border-slate-700 bg-[#0B111E] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {blurSwears ? <ShieldCheck className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                    {blurSwears ? 'Swears Blurred' : 'Filter Off'}
+                  </button>
+                </div>
+
+                <div className="flex-1 space-y-2 overflow-y-auto pr-1 text-xs">
+                  {room.feed
+                    .filter((ev) => {
+                      if (feedFilter === 'chat') return ev.type === 'chat';
+                      if (feedFilter === 'bids')
+                        return ev.type === 'bid' || ev.type === 'sold' || ev.type === 'unsold';
+                      if (feedFilter === 'trades') return ev.type === 'trade';
+                      return true;
+                    })
+                    .map((ev) => (
+                      <div
+                        key={ev.id}
+                        className="rounded-lg border border-slate-800/80 bg-[#0B111E]/70 px-3 py-2"
+                      >
+                        {ev.type === 'chat' ? (
+                          <p className="text-slate-200">
+                            <span className="font-bold text-amber-400">
+                              <FilteredChatText text={ev.ownerName ?? ''} blurSwears={blurSwears} />
+                              {ev.franchiseId ? ` (${ev.franchiseId})` : ''}:{' '}
+                            </span>
+                            <FilteredChatText text={ev.message} blurSwears={blurSwears} />
+                          </p>
+                        ) : (
+                          <p
+                            className={
+                              ev.type === 'sold'
+                                ? 'font-semibold text-emerald-400'
+                                : ev.type === 'trade'
+                                ? 'font-medium text-sky-300'
+                                : ev.type === 'unsold'
+                                ? 'text-slate-400'
+                                : ev.type === 'bid'
+                                ? 'text-slate-200'
+                                : 'text-amber-300'
+                            }
+                          >
+                            <FilteredChatText text={ev.message} blurSwears={blurSwears} />
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                </div>
+
+                <form onSubmit={handleChatSubmit} className="flex gap-2">
+                  <input
+                    type="text"
+                    data-testid="live-chat-input"
+                    value={chatText}
+                    onChange={(e) => setChatText(e.target.value)}
+                    placeholder="Send message to room..."
+                    aria-label="Room chat message"
+                    className="w-full rounded-lg border border-slate-700 bg-[#0B111E] px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    aria-label="Send chat message"
+                    className="inline-flex cursor-pointer items-center justify-center rounded-lg bg-amber-500 px-3.5 py-2 text-slate-950 transition-colors hover:bg-amber-400"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+    </main>
+  );
+}

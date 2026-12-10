@@ -1,0 +1,6 @@
+{
+  "name": "IPL Auction Game",
+  "description": "Free browser-based multiplayer IPL cricket player auction simulator featuring Mini Auction 2027, Mega Auction, and Legends + Mega Auction modes with real-time bidding.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="42%" r="60%">
+      <stop offset="0%" stop-color="#1D2A45" />
+      <stop offset="65%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#0B111E" />
+    </radialGradient>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    <linearGradient id="silverGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC" />
+      <stop offset="100%" stop-color="#CBD5E1" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed dark stadium background -->
+  <rect width="512" height="512" rx="108" fill="url(#bgGlow)" />
+
+  <!-- Outer championship crest ring -->
+  <path
+    d="M256 64 L404 114 V246 C404 338 340 412 256 446 C172 412 108 338 108 246 V114 Z"
+    fill="#0B111E"
+    fill-opacity="0.72"
+    stroke="url(#goldGrad)"
+    stroke-width="14"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M256 86 L384 130 V244 C384 324 328 388 256 420 C184 388 128 324 128 244 V130 Z"
+    fill="none"
+    stroke="#F59E0B"
+    stroke-opacity="0.28"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+
+  <!-- Stylized Cricket Stumps behind Gavel -->
+  <g stroke="url(#silverGrad)" stroke-width="10" stroke-linecap="round" opacity="0.22">
+    <line x1="216" y1="146" x2="216" y2="296" />
+    <line x1="256" y1="138" x2="256" y2="296" />
+    <line x1="296" y1="146" x2="296" y2="296" />
+  </g>
+
+  <!-- Auction Gavel Head (angled strike) -->
+  <g transform="translate(242, 200) rotate(-36)">
+    <rect x="-56" y="-32" width="112" height="54" rx="12" fill="url(#goldGrad)" />
+    <rect x="-66" y="-36" width="22" height="62" rx="8" fill="url(#silverGrad)" />
+    <rect x="44" y="-36" width="22" height="62" rx="8" fill="url(#silverGrad)" />
+    <!-- Gavel Handle -->
+    <rect x="-11" y="22" width="22" height="106" rx="10" fill="url(#silverGrad)" />
+    <rect x="-14" y="108" width="28" height="22" rx="8" fill="url(#goldGrad)" />
+  </g>
+
+  <!-- Striking Sound Block Base -->
+  <rect x="172" y="324" width="168" height="22" rx="11" fill="url(#goldGrad)" />
+  <rect x="192" y="310" width="128" height="12" rx="6" fill="#FDE68A" />
+
+  <!-- Subtle cricket ball accent at top -->
+  <circle cx="256" cy="122" r="14" fill="#EF4444" stroke="#FCA5A5" stroke-width="3" />
+</svg>

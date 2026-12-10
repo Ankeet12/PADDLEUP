@@ -1,0 +1,2149 @@
+import crypto from 'node:crypto';
+import {
+  canFranchiseBid,
+  clampCustomRules,
+  formatCr,
+  getFranchiseSquadSummary,
+  getRequiredBidAmount,
+  MODE_CONFIG,
+  roundCr,
+} from '../src/shared/auctionRules.ts';
+import { FRANCHISE_IDS, FRANCHISE_MAP } from '../src/shared/franchises.ts';
+import { buildRetainedPlayersMap, getPoolForMode } from '../src/shared/playerPool.ts';
+import type {
+  AuctionMode,
+  AuctionPlayer,
+  BidFeedEvent,
+  FranchiseId,
+  FranchiseState,
+  HammerResult,
+  PublicRoomSummary,
+  RoomParticipant,
+  RoomPhase,
+  RoomSnapshot,
+  RoomVisibility,
+  RtmAction,
+  RtmState,
+  SavedAuctionSession,
+  TradeProposal,
+} from '../src/shared/types.ts';
+
+export type { RtmAction };
+
+interface InternalRoom {
+  roomCode: string;
+  roomName: string;
+  mode: AuctionMode;
+  visibility: RoomVisibility;
+  phase: RoomPhase;
+  hostClientId: string;
+  totalPurseCr: number;
+  maxSquad: number;
+  maxOverseas: number;
+  rtmCardsPerTeam: number;
+  bidTimerSeconds: number;
+  timerEndsAtMs: number | null;
+  pausedRemainingMs: number | null;
+  pool: AuctionPlayer[];
+  playerById: Map<string, AuctionPlayer>;
+  currentPlayerIndex: number;
+  currentBidCr: number | null;
+  highestBidderFranchiseId: FranchiseId | null;
+  passedFranchiseIds: Set<FranchiseId>;
+  rtmState: RtmState | null;
+  lastHammerResult: HammerResult | null;
+  isAcceleratedRound: boolean;
+  acceleratedQueue: string[];
+  soldIds: string[];
+  unsoldIds: string[];
+  franchises: Record<FranchiseId, FranchiseState>;
+  participants: Map<string, RoomParticipant>;
+  feed: BidFeedEvent[];
+  trades: TradeProposal[];
+  cpuAutoFill: boolean;
+  createdAt: number;
+  nextCpuBidAtMs: number | null;
+  nextCpuRtmAtMs: number | null;
+  nextCpuTradeAtMs: number | null;
+  hammerEndsAtMs: number | null;
+}
+
+export type RoomBroadcastFn = (roomCode: string, snapshot: RoomSnapshot) => void;
+
+function generateRoomCode(existing: Set<string>): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let attempt = 0; attempt < 40; attempt++) {
+    let code = '';
+    for (let i = 0; i < 6; i++) {
+      code += chars[Math.floor(Math.random() * chars.length)];
+    }
+    if (!existing.has(code)) return code;
+  }
+  return crypto.randomUUID().slice(0, 6).toUpperCase();
+}
+
+export class RoomManager {
+  private rooms = new Map<string, InternalRoom>();
+  private onBroadcast?: RoomBroadcastFn;
+  private onPublicListChange?: () => void;
+
+  constructor(options?: {
+    onBroadcast?: RoomBroadcastFn;
+    onPublicListChange?: () => void;
+    seedPublicRooms?: boolean;
+  }) {
+    this.onBroadcast = options?.onBroadcast;
+    this.onPublicListChange = options?.onPublicListChange;
+    if (options?.seedPublicRooms !== false) {
+      this.seedInitialPublicRooms();
+    }
+  }
+
+  private seedInitialPublicRooms(): void {
+    this.createRoomInternal({
+      roomCode: 'IPL27M',
+      roomName: '2027 Mini Auction Open Table',
+      hostName: 'Open Lobby',
+      mode: 'mini_2027',
+      visibility: 'public',
+      franchiseId: null,
+      bidTimerSeconds: 12,
+      isSeededOpen: true,
+    });
+    this.createRoomInternal({
+      roomCode: 'MEGA27',
+      roomName: 'Mega Reset Full Pool Room',
+      hostName: 'Open Lobby',
+      mode: 'mega',
+      visibility: 'public',
+      franchiseId: null,
+      bidTimerSeconds: 12,
+      isSeededOpen: true,
+    });
+    this.createRoomInternal({
+      roomCode: 'LGND27',
+      roomName: 'IPL Legends + Mega Open Arena',
+      hostName: 'Open Lobby',
+      mode: 'mega_legends',
+      visibility: 'public',
+      franchiseId: null,
+      bidTimerSeconds: 12,
+      isSeededOpen: true,
+    });
+  }
+
+  private buildInitialFranchises(
+    mode: AuctionMode,
+    rules: {
+      totalPurseCr: number;
+      maxSquad: number;
+      maxOverseas: number;
+      rtmCardsPerTeam: number;
+    }
+  ): Record<FranchiseId, FranchiseState> {
+    const retainedMap = mode === 'mini_2027' ? buildRetainedPlayersMap() : null;
+    const franchises = {} as Record<FranchiseId, FranchiseState>;
+
+    for (const fid of FRANCHISE_IDS) {
+      const retained = retainedMap ? retainedMap[fid] : [];
+      const retainedCost = retained.reduce((sum, p) => sum + (p.retainedPriceCr ?? 0), 0);
+      franchises[fid] = {
+        franchiseId: fid,
+        ownerClientId: null,
+        ownerName: null,
+        isCpu: false,
+        initialPurseCr: rules.totalPurseCr,
+        purseRemainingCr: Math.max(0, roundCr(rules.totalPurseCr - retainedCost)),
+        retainedPlayers: retained,
+        boughtPlayers: [],
+        maxSquad: rules.maxSquad,
+        maxOverseas: rules.maxOverseas,
+        rtmCardsRemaining: rules.rtmCardsPerTeam,
+      };
+    }
+    return franchises;
+  }
+
+  private createRoomInternal(params: {
+    roomCode?: string;
+    roomName: string;
+    hostName: string;
+    mode: AuctionMode;
+    visibility: RoomVisibility;
+    franchiseId: FranchiseId | null;
+    totalPurseCr?: number;
+    maxSquad?: number;
+    maxOverseas?: number;
+    rtmCardsPerTeam?: number;
+    bidTimerSeconds?: number;
+    isSeededOpen?: boolean;
+  }): { room: InternalRoom; clientId: string } {
+    const existingCodes = new Set(this.rooms.keys());
+    const roomCode = params.roomCode && !existingCodes.has(params.roomCode)
+      ? params.roomCode
+      : generateRoomCode(existingCodes);
+
+    const rules = clampCustomRules(params.mode, {
+      totalPurseCr: params.totalPurseCr,
+      maxSquad: params.maxSquad,
+      maxOverseas: params.maxOverseas,
+      rtmCardsPerTeam: params.rtmCardsPerTeam,
+      bidTimerSeconds: params.bidTimerSeconds,
+    });
+
+    const pool = getPoolForMode(params.mode);
+    const playerById = new Map<string, AuctionPlayer>(pool.map((p) => [p.id, p]));
+    const franchises = this.buildInitialFranchises(params.mode, rules);
+    for (const fid of FRANCHISE_IDS) {
+      for (const r of franchises[fid].retainedPlayers) {
+        playerById.set(r.id, r);
+      }
+    }
+    const clientId = params.isSeededOpen ? '' : crypto.randomUUID();
+    const participants = new Map<string, RoomParticipant>();
+
+    if (!params.isSeededOpen) {
+      const chosenFid = params.franchiseId;
+      if (chosenFid) {
+        franchises[chosenFid].ownerClientId = clientId;
+        franchises[chosenFid].ownerName = params.hostName;
+      }
+      participants.set(clientId, {
+        clientId,
+        name: params.hostName,
+        franchiseId: chosenFid,
+        isSpectator: chosenFid === null,
+        isHost: true,
+        isConnected: true,
+      });
+    }
+
+    const room: InternalRoom = {
+      roomCode,
+      roomName: params.roomName.trim() || `${params.hostName}'s Auction Room`,
+      mode: params.mode,
+      visibility: params.visibility,
+      phase: 'LOBBY',
+      hostClientId: clientId,
+      totalPurseCr: rules.totalPurseCr,
+      maxSquad: rules.maxSquad,
+      maxOverseas: rules.maxOverseas,
+      rtmCardsPerTeam: rules.rtmCardsPerTeam,
+      bidTimerSeconds: rules.bidTimerSeconds,
+      timerEndsAtMs: null,
+      pausedRemainingMs: null,
+      pool,
+      playerById,
+      currentPlayerIndex: 0,
+      currentBidCr: null,
+      highestBidderFranchiseId: null,
+      passedFranchiseIds: new Set<FranchiseId>(),
+      rtmState: null,
+      lastHammerResult: null,
+      isAcceleratedRound: false,
+      acceleratedQueue: [],
+      soldIds: [],
+      unsoldIds: [],
+      franchises,
+      participants,
+      feed: [
+        {
+          id: crypto.randomUUID(),
+          type: 'system',
+          message: params.isSeededOpen
+            ? `Public ${MODE_CONFIG[params.mode].label} room opened. Claim a franchise to host!`
+            : `${params.hostName} created a ${params.visibility} ${MODE_CONFIG[params.mode].label} room.`,
+          timestamp: Date.now(),
+        },
+      ],
+      trades: [],
+      cpuAutoFill: false,
+      createdAt: Date.now(),
+      nextCpuBidAtMs: null,
+      nextCpuRtmAtMs: null,
+      nextCpuTradeAtMs: null,
+      hammerEndsAtMs: null,
+    };
+
+    this.rooms.set(roomCode, room);
+    return { room, clientId };
+  }
+
+  public createRoom(params: {
+    hostName: string;
+    roomName?: string;
+    mode: AuctionMode;
+    visibility: RoomVisibility;
+    franchiseId: FranchiseId | null;
+    totalPurseCr?: number;
+    maxSquad?: number;
+    maxOverseas?: number;
+    rtmCardsPerTeam?: number;
+    bidTimerSeconds?: number;
+  }): { clientId: string; snapshot: RoomSnapshot } {
+    const cleanName = params.hostName.trim();
+    if (!cleanName) {
+      throw new Error('Display name is required.');
+    }
+    const { room, clientId } = this.createRoomInternal({
+      roomName: params.roomName?.trim() || `${cleanName}'s IPL Auction`,
+      hostName: cleanName,
+      mode: params.mode,
+      visibility: params.visibility,
+      franchiseId: params.franchiseId,
+      totalPurseCr: params.totalPurseCr,
+      maxSquad: params.maxSquad,
+      maxOverseas: params.maxOverseas,
+      rtmCardsPerTeam: params.rtmCardsPerTeam,
+      bidTimerSeconds: params.bidTimerSeconds,
+    });
+    this.onPublicListChange?.();
+    return { clientId, snapshot: this.toSnapshot(room) };
+  }
+
+  public joinRoom(params: {
+    roomCode: string;
+    name: string;
+    franchiseId: FranchiseId | null;
+    asSpectator?: boolean;
+  }): { clientId: string; snapshot: RoomSnapshot } {
+    const code = params.roomCode.trim().toUpperCase();
+    const room = this.rooms.get(code);
+    if (!room) {
+      throw new Error(`Room "${code}" was not found.`);
+    }
+    const cleanName = params.name.trim();
+    if (!cleanName) {
+      throw new Error('Display name is required.');
+    }
+
+    const clientId = crypto.randomUUID();
+    let assignedFranchise: FranchiseId | null = null;
+    let isSpectator = Boolean(params.asSpectator);
+
+    if (!isSpectator && params.franchiseId) {
+      const target = room.franchises[params.franchiseId];
+      if (!target) {
+        throw new Error('Invalid franchise selected.');
+      }
+      if (target.ownerClientId && !target.isCpu) {
+        throw new Error(`${FRANCHISE_MAP[params.franchiseId].name} is already claimed.`);
+      }
+      target.ownerClientId = clientId;
+      target.ownerName = cleanName;
+      target.isCpu = false;
+      assignedFranchise = params.franchiseId;
+    } else if (!isSpectator && !params.franchiseId) {
+      // Auto-assign first open franchise if user didn't pick one, otherwise spectate
+      const openFid = FRANCHISE_IDS.find((fid) => !room.franchises[fid].ownerClientId || room.franchises[fid].isCpu);
+      if (openFid) {
+        room.franchises[openFid].ownerClientId = clientId;
+        room.franchises[openFid].ownerName = cleanName;
+        room.franchises[openFid].isCpu = false;
+        assignedFranchise = openFid;
+      } else {
+        isSpectator = true;
+      }
+    }
+
+    // If seeded open room or previous host disconnected, promote first connected human
+    const hasActiveHost = room.hostClientId && room.participants.get(room.hostClientId)?.isConnected;
+    const isHost = !hasActiveHost && !isSpectator;
+    if (isHost) {
+      for (const p of room.participants.values()) p.isHost = false;
+      room.hostClientId = clientId;
+    }
+
+    room.participants.set(clientId, {
+      clientId,
+      name: cleanName,
+      franchiseId: assignedFranchise,
+      isSpectator: assignedFranchise === null,
+      isHost,
+      isConnected: true,
+    });
+
+    this.pushFeed(room, {
+      type: 'system',
+      franchiseId: assignedFranchise ?? undefined,
+      message: assignedFranchise
+        ? `${cleanName} joined as ${FRANCHISE_MAP[assignedFranchise].shortName} owner.`
+        : `${cleanName} joined as Spectator.`,
+    });
+
+    const snapshot = this.toSnapshot(room);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    this.onPublicListChange?.();
+    return { clientId, snapshot };
+  }
+
+  public reconnectClient(roomCode: string, clientId: string): RoomSnapshot | null {
+    const room = this.rooms.get(roomCode.trim().toUpperCase());
+    if (!room) return null;
+    const participant = room.participants.get(clientId);
+    if (!participant) return null;
+    participant.isConnected = true;
+    const snapshot = this.toSnapshot(room);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public disconnectClient(roomCode: string, clientId: string): void {
+    const room = this.rooms.get(roomCode);
+    if (!room) return;
+    const participant = room.participants.get(clientId);
+    if (!participant) return;
+    participant.isConnected = false;
+
+    // Reassign host if host disconnected and another connected participant exists
+    if (room.hostClientId === clientId) {
+      const nextHost = Array.from(room.participants.values()).find(
+        (p) => p.isConnected && !p.isSpectator
+      ) ?? Array.from(room.participants.values()).find((p) => p.isConnected);
+      if (nextHost) {
+        participant.isHost = false;
+        nextHost.isHost = true;
+        room.hostClientId = nextHost.clientId;
+        this.pushFeed(room, {
+          type: 'system',
+          message: `${nextHost.name} is now the room host.`,
+        });
+      }
+    }
+
+    this.onBroadcast?.(room.roomCode, this.toSnapshot(room));
+    this.onPublicListChange?.();
+  }
+
+  public leaveRoom(roomCode: string, clientId: string): void {
+    const room = this.rooms.get(roomCode);
+    if (!room) return;
+    const participant = room.participants.get(clientId);
+    if (!participant) return;
+
+    if (participant.franchiseId) {
+      const f = room.franchises[participant.franchiseId];
+      if (f && f.ownerClientId === clientId) {
+        f.ownerClientId = null;
+        f.ownerName = null;
+        if (room.cpuAutoFill && room.phase !== 'LOBBY') {
+          f.isCpu = true;
+          f.ownerName = `${f.franchiseId} Auto-Bid`;
+        }
+      }
+    }
+    room.participants.delete(clientId);
+
+    if (room.hostClientId === clientId) {
+      const nextHost = Array.from(room.participants.values()).find((p) => p.isConnected);
+      if (nextHost) {
+        nextHost.isHost = true;
+        room.hostClientId = nextHost.clientId;
+      } else {
+        room.hostClientId = '';
+      }
+    }
+
+    this.pushFeed(room, {
+      type: 'system',
+      message: `${participant.name} left the room.`,
+    });
+
+    // Clean up private rooms when empty
+    if (room.participants.size === 0 && room.visibility === 'private') {
+      this.rooms.delete(roomCode);
+    } else {
+      this.onBroadcast?.(room.roomCode, this.toSnapshot(room));
+    }
+    this.onPublicListChange?.();
+  }
+
+  public selectFranchise(roomCode: string, clientId: string, franchiseId: FranchiseId | null): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+
+    if (franchiseId !== null) {
+      const target = room.franchises[franchiseId];
+      if (!target) throw new Error('Invalid franchise.');
+      if (target.ownerClientId && target.ownerClientId !== clientId && !target.isCpu) {
+        throw new Error(`${FRANCHISE_MAP[franchiseId].name} is already owned by ${target.ownerName}.`);
+      }
+    }
+
+    // Release previous franchise
+    if (participant.franchiseId && participant.franchiseId !== franchiseId) {
+      const prev = room.franchises[participant.franchiseId];
+      if (prev.ownerClientId === clientId) {
+        prev.ownerClientId = null;
+        prev.ownerName = null;
+        prev.isCpu = false;
+      }
+    }
+
+    if (franchiseId) {
+      const next = room.franchises[franchiseId];
+      next.ownerClientId = clientId;
+      next.ownerName = participant.name;
+      next.isCpu = false;
+      participant.franchiseId = franchiseId;
+      participant.isSpectator = false;
+    } else {
+      participant.franchiseId = null;
+      participant.isSpectator = true;
+    }
+
+    // Ensure non-spectator can host if no host active
+    if (!room.hostClientId) {
+      participant.isHost = true;
+      room.hostClientId = participant.clientId;
+    }
+
+    const snapshot = this.toSnapshot(room);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    this.onPublicListChange?.();
+    return snapshot;
+  }
+
+  public setCpuAutoFill(roomCode: string, clientId: string, enabled: boolean): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    room.cpuAutoFill = enabled;
+
+    for (const fid of FRANCHISE_IDS) {
+      const f = room.franchises[fid];
+      if (!f.ownerClientId) {
+        f.isCpu = enabled;
+        f.ownerName = enabled ? `${fid} CPU Rival` : null;
+      }
+    }
+
+    this.pushFeed(room, {
+      type: 'system',
+      message: enabled
+        ? 'CPU rivals enabled for unclaimed franchises.'
+        : 'CPU rivals disabled for unclaimed franchises.',
+    });
+
+    const snapshot = this.toSnapshot(room);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public setBidTimer(roomCode: string, clientId: string, seconds: number): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    room.bidTimerSeconds = Math.min(30, Math.max(6, Math.round(seconds)));
+    const snapshot = this.toSnapshot(room);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public updateRoomRules(
+    roomCode: string,
+    clientId: string,
+    input: {
+      totalPurseCr?: number;
+      maxSquad?: number;
+      maxOverseas?: number;
+      rtmCardsPerTeam?: number;
+      bidTimerSeconds?: number;
+    }
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    if (room.phase !== 'LOBBY') {
+      throw new Error('Room rules can only be changed while in the lobby.');
+    }
+
+    const next = clampCustomRules(room.mode, {
+      totalPurseCr: input.totalPurseCr ?? room.totalPurseCr,
+      maxSquad: input.maxSquad ?? room.maxSquad,
+      maxOverseas: input.maxOverseas ?? room.maxOverseas,
+      rtmCardsPerTeam: input.rtmCardsPerTeam ?? room.rtmCardsPerTeam,
+      bidTimerSeconds: input.bidTimerSeconds ?? room.bidTimerSeconds,
+    });
+
+    room.totalPurseCr = next.totalPurseCr;
+    room.maxSquad = next.maxSquad;
+    room.maxOverseas = next.maxOverseas;
+    room.rtmCardsPerTeam = next.rtmCardsPerTeam;
+    room.bidTimerSeconds = next.bidTimerSeconds;
+
+    for (const fid of FRANCHISE_IDS) {
+      const f = room.franchises[fid];
+      const retainedCost = f.retainedPlayers.reduce(
+        (sum, p) => sum + (p.retainedPriceCr ?? 0),
+        0
+      );
+      f.initialPurseCr = next.totalPurseCr;
+      f.purseRemainingCr = Math.max(0, roundCr(next.totalPurseCr - retainedCost));
+      f.maxSquad = next.maxSquad;
+      f.maxOverseas = next.maxOverseas;
+      f.rtmCardsRemaining = next.rtmCardsPerTeam;
+    }
+
+    this.pushFeed(room, {
+      type: 'system',
+      message: `Host updated rules: ${formatCr(next.totalPurseCr)} purse · ${next.maxSquad} max squad · ${next.maxOverseas} overseas slots · ${next.rtmCardsPerTeam} RTM · ${next.bidTimerSeconds}s timer.`,
+    });
+
+    const snapshot = this.toSnapshot(room);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public startAuction(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    if (room.phase !== 'LOBBY') {
+      throw new Error('Auction has already started.');
+    }
+
+    room.phase = 'LIVE';
+    room.currentPlayerIndex = 0;
+    room.currentBidCr = null;
+    room.highestBidderFranchiseId = null;
+    room.passedFranchiseIds.clear();
+    room.lastHammerResult = null;
+    room.timerEndsAtMs = nowMs + room.bidTimerSeconds * 1000;
+    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1400 : null;
+
+    const first = room.pool[0];
+    if (first) {
+      this.pushFeed(room, {
+        type: 'set',
+        message: `Auction started — Set ${first.setNumber}: ${first.setName}`,
+      });
+    }
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    this.onPublicListChange?.();
+    return snapshot;
+  }
+
+  public placeBid(
+    roomCode: string,
+    clientId: string,
+    customAmountCr?: number,
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    if (!participant.franchiseId) {
+      throw new Error('Spectators cannot place bids. Claim an open franchise to bid.');
+    }
+    if (room.phase !== 'LIVE') {
+      throw new Error('Bidding is not active right now.');
+    }
+    return this.executeFranchiseBid(room, participant.franchiseId, customAmountCr, nowMs);
+  }
+
+  private executeFranchiseBid(
+    room: InternalRoom,
+    franchiseId: FranchiseId,
+    customAmountCr?: number,
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const player = room.pool[room.currentPlayerIndex];
+    if (!player) throw new Error('No active player on the block.');
+
+    const franchise = room.franchises[franchiseId];
+    const minNext = getRequiredBidAmount(room.currentBidCr, player.basePriceCr);
+    const bidAmount = customAmountCr !== undefined ? roundCr(customAmountCr) : minNext;
+
+    if (bidAmount < minNext) {
+      throw new Error(`Minimum next bid is ${formatCr(minNext)}.`);
+    }
+
+    const check = canFranchiseBid(
+      franchise,
+      player,
+      bidAmount,
+      room.highestBidderFranchiseId,
+      room.playerById
+    );
+    if (!check.allowed) {
+      throw new Error(check.reason ?? 'Cannot place bid.');
+    }
+
+    room.currentBidCr = bidAmount;
+    room.highestBidderFranchiseId = franchiseId;
+    room.passedFranchiseIds.delete(franchiseId);
+    room.timerEndsAtMs = nowMs + room.bidTimerSeconds * 1000;
+    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1100 + Math.floor(Math.random() * 1100) : null;
+
+    this.pushFeed(room, {
+      type: 'bid',
+      franchiseId,
+      playerId: player.id,
+      playerName: player.name,
+      ownerName: franchise.ownerName ?? FRANCHISE_MAP[franchiseId].shortName,
+      amountCr: bidAmount,
+      message: `${FRANCHISE_MAP[franchiseId].shortName} bid ${formatCr(bidAmount)} for ${player.name}`,
+    });
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public passCurrentPlayer(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    if (!participant.franchiseId || room.phase !== 'LIVE') {
+      return this.toSnapshot(room, nowMs);
+    }
+
+    if (room.highestBidderFranchiseId === participant.franchiseId) {
+      throw new Error('You hold the highest bid and cannot pass.');
+    }
+
+    room.passedFranchiseIds.add(participant.franchiseId);
+
+    // Check if all active human franchises (except highest bidder) have passed and CPU fill is off
+    const activeHumans = FRANCHISE_IDS.filter((fid) => {
+      const f = room.franchises[fid];
+      return f.ownerClientId && !f.isCpu && fid !== room.highestBidderFranchiseId;
+    });
+    if (!room.cpuAutoFill && activeHumans.length > 0 && activeHumans.every((fid) => room.passedFranchiseIds.has(fid))) {
+      // Shorten remaining timer to 1.5s for snappy hammer resolution
+      if (room.timerEndsAtMs && room.timerEndsAtMs - nowMs > 1500) {
+        room.timerEndsAtMs = nowMs + 1500;
+      }
+    }
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public pauseAuction(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    if (room.phase !== 'LIVE') return this.toSnapshot(room, nowMs);
+
+    room.pausedRemainingMs = room.timerEndsAtMs ? Math.max(1000, room.timerEndsAtMs - nowMs) : room.bidTimerSeconds * 1000;
+    room.timerEndsAtMs = null;
+    room.phase = 'PAUSED';
+    this.pushFeed(room, { type: 'system', message: 'Auction paused by host.' });
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public resumeAuction(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    if (room.phase !== 'PAUSED') return this.toSnapshot(room, nowMs);
+
+    const remaining = room.pausedRemainingMs ?? room.bidTimerSeconds * 1000;
+    room.timerEndsAtMs = nowMs + remaining;
+    room.pausedRemainingMs = null;
+    room.phase = 'LIVE';
+    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1200 : null;
+    this.pushFeed(room, { type: 'system', message: 'Auction resumed.' });
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public settleNow(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    if (room.phase !== 'LIVE' && room.phase !== 'PAUSED') {
+      return this.toSnapshot(room, nowMs);
+    }
+    this.settleCurrentPlayer(room, nowMs);
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public jumpToNextSet(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    const current = room.pool[room.currentPlayerIndex];
+    if (!current) return this.toSnapshot(room, nowMs);
+
+    // Mark remaining players in current set as unsold if skipping
+    const currentSet = current.setNumber;
+    let idx = room.currentPlayerIndex;
+    while (idx < room.pool.length && room.pool[idx].setNumber === currentSet) {
+      const p = room.pool[idx];
+      if (!room.soldIds.includes(p.id) && !room.unsoldIds.includes(p.id)) {
+        room.unsoldIds.push(p.id);
+      }
+      idx++;
+    }
+
+    if (idx >= room.pool.length) {
+      room.phase = 'COMPLETED';
+      room.timerEndsAtMs = null;
+      this.pushFeed(room, { type: 'system', message: 'All sets complete! Auction concluded.' });
+    } else {
+      room.currentPlayerIndex = idx;
+      room.currentBidCr = null;
+      room.highestBidderFranchiseId = null;
+      room.passedFranchiseIds.clear();
+      room.lastHammerResult = null;
+      room.phase = 'LIVE';
+      room.timerEndsAtMs = nowMs + room.bidTimerSeconds * 1000;
+      room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1400 : null;
+      const nextP = room.pool[idx];
+      this.pushFeed(room, {
+        type: 'set',
+        message: `Skipped to Set ${nextP.setNumber}: ${nextP.setName}`,
+      });
+    }
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public toggleAcceleratedRound(
+    roomCode: string,
+    clientId: string,
+    enabled: boolean,
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    if (room.phase === 'LOBBY' || room.phase === 'COMPLETED') {
+      throw new Error('Accelerated round can only be toggled during an active auction.');
+    }
+
+    room.isAcceleratedRound = enabled;
+    if (enabled && room.phase === 'LIVE' && room.timerEndsAtMs) {
+      const cappedEnd = nowMs + Math.min(room.bidTimerSeconds, 8) * 1000;
+      if (room.timerEndsAtMs > cappedEnd) {
+        room.timerEndsAtMs = cappedEnd;
+      }
+    }
+
+    this.pushFeed(room, {
+      type: 'accelerate',
+      message: enabled
+        ? 'Accelerated Round activated! Owners can nominate specific upcoming or unsold players.'
+        : 'Accelerated Round paused — returning to standard set order.',
+    });
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public nominatePlayer(
+    roomCode: string,
+    clientId: string,
+    playerId: string,
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    if (!room.isAcceleratedRound && room.hostClientId !== clientId) {
+      throw new Error('Enable Accelerated Round first to nominate specific players.');
+    }
+    if (participant.isSpectator && room.hostClientId !== clientId) {
+      throw new Error('Only franchise owners or the host can nominate players.');
+    }
+    if (room.phase === 'LOBBY' || room.phase === 'COMPLETED') {
+      throw new Error('Cannot nominate players right now.');
+    }
+
+    const target = room.playerById.get(playerId);
+    if (!target) throw new Error('Player not found in this auction pool.');
+    if (room.soldIds.includes(playerId)) {
+      throw new Error(`${target.name} has already been sold.`);
+    }
+    const current = room.pool[room.currentPlayerIndex];
+    if (current?.id === playerId) {
+      throw new Error(`${target.name} is currently on the block.`);
+    }
+    if (room.acceleratedQueue.includes(playerId)) {
+      throw new Error(`${target.name} is already in the nomination queue.`);
+    }
+    if (room.acceleratedQueue.length >= 20) {
+      throw new Error('Nomination queue is full (max 20 players).');
+    }
+
+    room.acceleratedQueue.push(playerId);
+    this.pushFeed(room, {
+      type: 'accelerate',
+      playerId: target.id,
+      playerName: target.name,
+      ownerName: participant.name,
+      message: `${participant.name} nominated ${target.name} (${target.role} · Set ${target.setNumber}) for Accelerated Round.`,
+    });
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public respondRtm(
+    roomCode: string,
+    clientId: string,
+    action: RtmAction,
+    raiseAmountCr?: number,
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    if (room.phase !== 'RTM_DECISION' || !room.rtmState) {
+      throw new Error('No active RTM decision right now.');
+    }
+
+    const rtm = room.rtmState;
+    const actingFranchiseId =
+      rtm.step === 'COUNTER_RAISE' ? rtm.highestBidderFranchiseId : rtm.formerFranchiseId;
+
+    if (participant.franchiseId !== actingFranchiseId) {
+      throw new Error(
+        `Waiting for ${FRANCHISE_MAP[actingFranchiseId].name} to make the RTM decision.`
+      );
+    }
+
+    this.executeRtmDecision(room, actingFranchiseId, action, raiseAmountCr, nowMs);
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  private executeRtmDecision(
+    room: InternalRoom,
+    franchiseId: FranchiseId,
+    action: RtmAction,
+    raiseAmountCr?: number,
+    nowMs = Date.now()
+  ): void {
+    const rtm = room.rtmState;
+    const player = room.pool[room.currentPlayerIndex];
+    if (!rtm || !player) return;
+
+    const formerTeam = room.franchises[rtm.formerFranchiseId];
+    const winningTeam = room.franchises[rtm.highestBidderFranchiseId];
+
+    if (rtm.step === 'ASK_RTM' && franchiseId === rtm.formerFranchiseId) {
+      if (action === 'DECLINE_RTM') {
+        this.pushFeed(room, {
+          type: 'rtm',
+          franchiseId: rtm.formerFranchiseId,
+          playerId: player.id,
+          playerName: player.name,
+          message: `${FRANCHISE_MAP[rtm.formerFranchiseId].shortName} declined RTM for ${player.name}.`,
+        });
+        this.finalizeSale(room, player, rtm.highestBidderFranchiseId, rtm.currentBidCr, false, nowMs);
+        return;
+      }
+
+      if (action === 'USE_RTM') {
+        rtm.usedRtm = true;
+        const minRaise = getRequiredBidAmount(rtm.currentBidCr, player.basePriceCr);
+        const canWinnerRaise = canFranchiseBid(
+          winningTeam,
+          player,
+          minRaise,
+          null,
+          room.playerById
+        ).allowed;
+
+        if (!canWinnerRaise) {
+          this.finalizeSale(room, player, rtm.formerFranchiseId, rtm.currentBidCr, true, nowMs);
+          return;
+        }
+
+        rtm.step = 'COUNTER_RAISE';
+        room.timerEndsAtMs = nowMs + 10000;
+        room.nextCpuRtmAtMs = winningTeam.isCpu ? nowMs + 1100 : null;
+        this.pushFeed(room, {
+          type: 'rtm',
+          franchiseId: rtm.formerFranchiseId,
+          playerId: player.id,
+          playerName: player.name,
+          message: `RTM CARD PLAYED! ${FRANCHISE_MAP[rtm.formerFranchiseId].shortName} matched ${formatCr(rtm.currentBidCr)}. ${FRANCHISE_MAP[rtm.highestBidderFranchiseId].shortName} has one final raise.`,
+        });
+        return;
+      }
+    }
+
+    if (rtm.step === 'COUNTER_RAISE' && franchiseId === rtm.highestBidderFranchiseId) {
+      if (action === 'KEEP_BID') {
+        this.finalizeSale(room, player, rtm.formerFranchiseId, rtm.currentBidCr, true, nowMs);
+        return;
+      }
+
+      if (action === 'RAISE_BID') {
+        const minRaise = getRequiredBidAmount(rtm.currentBidCr, player.basePriceCr);
+        const nextOffer = raiseAmountCr !== undefined ? roundCr(raiseAmountCr) : minRaise;
+        if (nextOffer < minRaise) {
+          throw new Error(`Counter-raise must be at least ${formatCr(minRaise)}.`);
+        }
+        const winnerCheck = canFranchiseBid(winningTeam, player, nextOffer, null, room.playerById);
+        if (!winnerCheck.allowed) {
+          throw new Error(winnerCheck.reason ?? 'Cannot raise RTM counter-bid.');
+        }
+
+        rtm.currentBidCr = nextOffer;
+        const formerCanMatch = canFranchiseBid(
+          formerTeam,
+          player,
+          nextOffer,
+          null,
+          room.playerById
+        ).allowed;
+
+        if (!formerCanMatch) {
+          this.pushFeed(room, {
+            type: 'rtm',
+            franchiseId: rtm.highestBidderFranchiseId,
+            playerId: player.id,
+            playerName: player.name,
+            amountCr: nextOffer,
+            message: `${FRANCHISE_MAP[rtm.highestBidderFranchiseId].shortName} raised to ${formatCr(nextOffer)} — exceeds ${FRANCHISE_MAP[rtm.formerFranchiseId].shortName}'s purse!`,
+          });
+          this.finalizeSale(room, player, rtm.highestBidderFranchiseId, nextOffer, false, nowMs);
+          return;
+        }
+
+        rtm.step = 'FINAL_MATCH';
+        room.timerEndsAtMs = nowMs + 10000;
+        room.nextCpuRtmAtMs = formerTeam.isCpu ? nowMs + 1100 : null;
+        this.pushFeed(room, {
+          type: 'rtm',
+          franchiseId: rtm.highestBidderFranchiseId,
+          playerId: player.id,
+          playerName: player.name,
+          amountCr: nextOffer,
+          message: `COUNTER-RAISE! ${FRANCHISE_MAP[rtm.highestBidderFranchiseId].shortName} bumped offer to ${formatCr(nextOffer)}. ${FRANCHISE_MAP[rtm.formerFranchiseId].shortName} to match or fold!`,
+        });
+        return;
+      }
+    }
+
+    if (rtm.step === 'FINAL_MATCH' && franchiseId === rtm.formerFranchiseId) {
+      if (action === 'MATCH_RTM') {
+        this.finalizeSale(room, player, rtm.formerFranchiseId, rtm.currentBidCr, true, nowMs);
+        return;
+      }
+      if (action === 'DECLINE_MATCH') {
+        this.pushFeed(room, {
+          type: 'rtm',
+          franchiseId: rtm.formerFranchiseId,
+          playerId: player.id,
+          playerName: player.name,
+          message: `${FRANCHISE_MAP[rtm.formerFranchiseId].shortName} folded at ${formatCr(rtm.currentBidCr)}.`,
+        });
+        this.finalizeSale(room, player, rtm.highestBidderFranchiseId, rtm.currentBidCr, false, nowMs);
+        return;
+      }
+    }
+
+    throw new Error('Invalid RTM action for current step.');
+  }
+
+  public exportRoomSession(roomCode: string, clientId: string, nowMs = Date.now()): SavedAuctionSession {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+
+    if (room.phase === 'LIVE') {
+      room.pausedRemainingMs = room.timerEndsAtMs
+        ? Math.max(1000, room.timerEndsAtMs - nowMs)
+        : room.bidTimerSeconds * 1000;
+      room.timerEndsAtMs = null;
+      room.phase = 'PAUSED';
+      this.pushFeed(room, {
+        type: 'system',
+        message: 'Auction paused and saved for later resumption.',
+      });
+      this.onBroadcast?.(room.roomCode, this.toSnapshot(room, nowMs));
+    }
+
+    const franchises = {} as SavedAuctionSession['franchises'];
+    for (const fid of FRANCHISE_IDS) {
+      const f = room.franchises[fid];
+      franchises[fid] = {
+        franchiseId: fid,
+        isCpu: f.isCpu,
+        ownerLabel: f.ownerName,
+        initialPurseCr: f.initialPurseCr,
+        purseRemainingCr: f.purseRemainingCr,
+        boughtPlayers: [...f.boughtPlayers],
+        maxSquad: f.maxSquad,
+        maxOverseas: f.maxOverseas,
+        rtmCardsRemaining: f.rtmCardsRemaining,
+      };
+    }
+
+    return {
+      version: 1,
+      savedAt: nowMs,
+      sourceRoomCode: room.roomCode,
+      roomName: room.roomName,
+      mode: room.mode,
+      visibility: room.visibility,
+      totalPurseCr: room.totalPurseCr,
+      maxSquad: room.maxSquad,
+      maxOverseas: room.maxOverseas,
+      rtmCardsPerTeam: room.rtmCardsPerTeam,
+      bidTimerSeconds: room.bidTimerSeconds,
+      savedFromPhase:
+        room.phase === 'COMPLETED'
+          ? 'COMPLETED'
+          : room.phase === 'LOBBY'
+          ? 'LOBBY'
+          : 'PAUSED',
+      currentPlayerIndex: room.currentPlayerIndex,
+      currentBidCr: room.currentBidCr,
+      highestBidderFranchiseId: room.highestBidderFranchiseId,
+      isAcceleratedRound: room.isAcceleratedRound,
+      acceleratedQueue: [...room.acceleratedQueue],
+      soldIds: [...room.soldIds],
+      unsoldIds: [...room.unsoldIds],
+      franchises,
+      feed: room.feed.slice(0, 60),
+      trades: room.trades.slice(0, 40),
+    };
+  }
+
+  public resumeSavedSession(params: {
+    hostName: string;
+    franchiseId: FranchiseId | null;
+    session: SavedAuctionSession;
+  }): { clientId: string; snapshot: RoomSnapshot } {
+    const cleanName = params.hostName.trim();
+    if (!cleanName) throw new Error('Display name is required to resume a saved session.');
+
+    const s = params.session;
+    if (!s || s.version !== 1 || !MODE_CONFIG[s.mode]) {
+      throw new Error('Invalid or unsupported saved auction session file.');
+    }
+
+    const { room, clientId } = this.createRoomInternal({
+      roomName: s.roomName || `${cleanName}'s Resumed Auction`,
+      hostName: cleanName,
+      mode: s.mode,
+      visibility: s.visibility ?? 'private',
+      franchiseId: params.franchiseId,
+      totalPurseCr: s.totalPurseCr,
+      maxSquad: s.maxSquad,
+      maxOverseas: s.maxOverseas,
+      rtmCardsPerTeam: s.rtmCardsPerTeam,
+      bidTimerSeconds: s.bidTimerSeconds,
+    });
+
+    room.phase = s.savedFromPhase ?? 'PAUSED';
+    room.currentPlayerIndex = Math.max(
+      0,
+      Math.min(room.pool.length - 1, Number(s.currentPlayerIndex) || 0)
+    );
+    room.currentBidCr = s.currentBidCr ?? null;
+    room.highestBidderFranchiseId = s.highestBidderFranchiseId ?? null;
+    room.isAcceleratedRound = Boolean(s.isAcceleratedRound);
+    room.acceleratedQueue = Array.isArray(s.acceleratedQueue)
+      ? s.acceleratedQueue.filter((id) => room.playerById.has(id) && !(s.soldIds ?? []).includes(id))
+      : [];
+    room.soldIds = Array.isArray(s.soldIds) ? s.soldIds.filter((id) => room.playerById.has(id)) : [];
+    room.unsoldIds = Array.isArray(s.unsoldIds)
+      ? s.unsoldIds.filter((id) => room.playerById.has(id) && !room.soldIds.includes(id))
+      : [];
+
+    for (const fid of FRANCHISE_IDS) {
+      const savedF = s.franchises?.[fid];
+      const target = room.franchises[fid];
+      if (!savedF) continue;
+      target.initialPurseCr = savedF.initialPurseCr ?? room.totalPurseCr;
+      target.purseRemainingCr = Math.max(0, roundCr(savedF.purseRemainingCr ?? room.totalPurseCr));
+      target.boughtPlayers = Array.isArray(savedF.boughtPlayers) ? [...savedF.boughtPlayers] : [];
+      target.maxSquad = savedF.maxSquad ?? room.maxSquad;
+      target.maxOverseas = savedF.maxOverseas ?? room.maxOverseas;
+      target.rtmCardsRemaining = savedF.rtmCardsRemaining ?? room.rtmCardsPerTeam;
+      if (fid !== params.franchiseId && savedF.isCpu) {
+        target.isCpu = true;
+        target.ownerName = savedF.ownerLabel ?? `${fid} CPU Rival`;
+        room.cpuAutoFill = true;
+      }
+    }
+
+    if (room.phase === 'PAUSED') {
+      room.pausedRemainingMs = room.bidTimerSeconds * 1000;
+    }
+
+    if (Array.isArray(s.feed)) {
+      room.feed = [...s.feed.slice(0, 40)];
+    }
+    if (Array.isArray(s.trades)) {
+      room.trades = [...s.trades.slice(0, 40)];
+    }
+    this.pushFeed(room, {
+      type: 'system',
+      message: `${cleanName} resumed saved session (${room.soldIds.length} sold · Set ${
+        room.pool[room.currentPlayerIndex]?.setNumber ?? 1
+      }).`,
+    });
+
+    this.onPublicListChange?.();
+    return { clientId, snapshot: this.toSnapshot(room) };
+  }
+
+  public endAuction(roomCode: string, clientId: string): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    room.phase = 'COMPLETED';
+    room.timerEndsAtMs = null;
+    room.hammerEndsAtMs = null;
+    room.rtmState = null;
+    room.nextCpuRtmAtMs = null;
+    this.pushFeed(room, { type: 'system', message: 'Auction concluded by host.' });
+    const snapshot = this.toSnapshot(room);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    this.onPublicListChange?.();
+    return snapshot;
+  }
+
+  public addChatMessage(roomCode: string, clientId: string, text: string): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    const clean = text.trim().slice(0, 180);
+    if (!clean) return this.toSnapshot(room);
+
+    this.pushFeed(room, {
+      type: 'chat',
+      franchiseId: participant.franchiseId ?? undefined,
+      ownerName: participant.name,
+      message: clean,
+    });
+    const snapshot = this.toSnapshot(room);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public proposeTrade(
+    roomCode: string,
+    clientId: string,
+    params: {
+      toFranchiseId: FranchiseId;
+      offeredPlayerIds: string[];
+      requestedPlayerIds: string[];
+      cashAdjustmentCr?: number;
+      note?: string;
+    },
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    if (!participant.franchiseId) {
+      throw new Error('Only franchise owners can propose trades.');
+    }
+    if (room.phase === 'LOBBY') {
+      throw new Error('Trading opens once the auction begins.');
+    }
+
+    const fromFid = participant.franchiseId;
+    const toFid = params.toFranchiseId;
+    if (fromFid === toFid) {
+      throw new Error('Choose a different franchise to propose a trade.');
+    }
+
+    const toTeam = room.franchises[toFid];
+    if (!toTeam || (!toTeam.ownerClientId && !toTeam.isCpu)) {
+      throw new Error(`${FRANCHISE_MAP[toFid].shortName} has no active owner or CPU manager.`);
+    }
+
+    const offeredIds = Array.from(new Set(params.offeredPlayerIds.filter(Boolean)));
+    const requestedIds = Array.from(new Set(params.requestedPlayerIds.filter(Boolean)));
+    if (requestedIds.length === 0) {
+      throw new Error('Select at least one player you want from the target franchise.');
+    }
+
+    const rawCash = Number(params.cashAdjustmentCr ?? 0);
+    if (!Number.isFinite(rawCash) || Math.abs(rawCash) > 150) {
+      throw new Error('Cash adjustment must be between -₹150 Cr and +₹150 Cr.');
+    }
+    const cashAdjustmentCr = roundCr(rawCash);
+
+    this.validateTradeFeasibility(room, fromFid, toFid, offeredIds, requestedIds, cashAdjustmentCr);
+
+    const cleanNote = (params.note ?? '').trim().slice(0, 220);
+    const trade: TradeProposal = {
+      id: crypto.randomUUID(),
+      fromFranchiseId: fromFid,
+      toFranchiseId: toFid,
+      offeredPlayerIds: offeredIds,
+      requestedPlayerIds: requestedIds,
+      cashAdjustmentCr,
+      note: cleanNote,
+      status: 'PENDING',
+      comments: cleanNote
+        ? [
+            {
+              id: crypto.randomUUID(),
+              franchiseId: fromFid,
+              authorName: participant.name,
+              message: cleanNote,
+              timestamp: nowMs,
+            },
+          ]
+        : [],
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    };
+
+    room.trades.unshift(trade);
+    if (room.trades.length > 50) {
+      room.trades.length = 50;
+    }
+
+    if (toTeam.isCpu) {
+      room.nextCpuTradeAtMs = nowMs + 1000;
+    }
+
+    const reqNames = requestedIds.map((id) => room.playerById.get(id)?.name ?? id).join(', ');
+    const cashSuffix =
+      cashAdjustmentCr > 0
+        ? ` + ${formatCr(cashAdjustmentCr)}`
+        : cashAdjustmentCr < 0
+        ? ` (asking ${formatCr(Math.abs(cashAdjustmentCr))} cash)`
+        : '';
+    this.pushFeed(room, {
+      type: 'trade',
+      franchiseId: fromFid,
+      ownerName: participant.name,
+      message: `TRADE OFFER: ${FRANCHISE_MAP[fromFid].shortName} → ${FRANCHISE_MAP[toFid].shortName} for ${reqNames}${cashSuffix}.`,
+    });
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public respondTrade(
+    roomCode: string,
+    clientId: string,
+    params: {
+      tradeId: string;
+      decision: 'AGREE' | 'DISAGREE' | 'CANCEL';
+      comment?: string;
+    },
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    const trade = room.trades.find((t) => t.id === params.tradeId);
+    if (!trade) {
+      throw new Error('Trade proposal not found.');
+    }
+    if (trade.status !== 'PENDING') {
+      throw new Error(`This trade has already been ${trade.status.toLowerCase()}.`);
+    }
+
+    const cleanComment = (params.comment ?? '').trim().slice(0, 220);
+
+    if (params.decision === 'CANCEL') {
+      if (participant.franchiseId !== trade.fromFranchiseId) {
+        throw new Error('Only the proposing franchise can withdraw this deal.');
+      }
+      trade.status = 'CANCELLED';
+      trade.updatedAt = nowMs;
+      trade.resolvedByName = participant.name;
+      if (cleanComment) {
+        trade.comments.push({
+          id: crypto.randomUUID(),
+          franchiseId: participant.franchiseId,
+          authorName: participant.name,
+          message: cleanComment,
+          timestamp: nowMs,
+        });
+      }
+      this.pushFeed(room, {
+        type: 'trade',
+        franchiseId: trade.fromFranchiseId,
+        message: `${FRANCHISE_MAP[trade.fromFranchiseId].shortName} withdrew their trade offer to ${FRANCHISE_MAP[trade.toFranchiseId].shortName}.`,
+      });
+      const snapshot = this.toSnapshot(room, nowMs);
+      this.onBroadcast?.(room.roomCode, snapshot);
+      return snapshot;
+    }
+
+    if (participant.franchiseId !== trade.toFranchiseId) {
+      throw new Error(`Only ${FRANCHISE_MAP[trade.toFranchiseId].shortName} can agree or disagree with this trade.`);
+    }
+
+    this.applyTradeDecision(
+      room,
+      trade,
+      params.decision,
+      participant.name,
+      participant.franchiseId,
+      cleanComment,
+      nowMs
+    );
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  public commentTrade(
+    roomCode: string,
+    clientId: string,
+    params: { tradeId: string; message: string },
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    const trade = room.trades.find((t) => t.id === params.tradeId);
+    if (!trade) {
+      throw new Error('Trade proposal not found.');
+    }
+    const clean = params.message.trim().slice(0, 220);
+    if (!clean) {
+      throw new Error('Please enter a feedback comment before posting.');
+    }
+
+    trade.comments.push({
+      id: crypto.randomUUID(),
+      franchiseId: participant.franchiseId,
+      authorName: participant.name,
+      message: clean,
+      timestamp: nowMs,
+    });
+    trade.updatedAt = nowMs;
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  private getRosterPlayerIds(franchise: FranchiseState): Set<string> {
+    const ids = new Set<string>();
+    for (const r of franchise.retainedPlayers) ids.add(r.id);
+    for (const b of franchise.boughtPlayers) ids.add(b.playerId);
+    return ids;
+  }
+
+  private validateTradeFeasibility(
+    room: InternalRoom,
+    fromFid: FranchiseId,
+    toFid: FranchiseId,
+    offeredIds: string[],
+    requestedIds: string[],
+    cashAdjustmentCr: number
+  ): void {
+    const fromTeam = room.franchises[fromFid];
+    const toTeam = room.franchises[toFid];
+    const fromRoster = this.getRosterPlayerIds(fromTeam);
+    const toRoster = this.getRosterPlayerIds(toTeam);
+
+    for (const pid of offeredIds) {
+      if (!fromRoster.has(pid)) {
+        const name = room.playerById.get(pid)?.name ?? pid;
+        throw new Error(`${FRANCHISE_MAP[fromFid].shortName} no longer owns ${name}.`);
+      }
+    }
+    for (const pid of requestedIds) {
+      if (!toRoster.has(pid)) {
+        const name = room.playerById.get(pid)?.name ?? pid;
+        throw new Error(`${FRANCHISE_MAP[toFid].shortName} no longer owns ${name}.`);
+      }
+    }
+
+    // Check resulting purses
+    const fromNextPurse = roundCr(fromTeam.purseRemainingCr - cashAdjustmentCr);
+    const toNextPurse = roundCr(toTeam.purseRemainingCr + cashAdjustmentCr);
+    if (fromNextPurse < 0) {
+      throw new Error(
+        `${FRANCHISE_MAP[fromFid].shortName} only has ${formatCr(fromTeam.purseRemainingCr)} remaining for this cash deal.`
+      );
+    }
+    if (toNextPurse < 0) {
+      throw new Error(
+        `${FRANCHISE_MAP[toFid].shortName} only has ${formatCr(toTeam.purseRemainingCr)} remaining for this cash deal.`
+      );
+    }
+
+    // Check resulting squad sizes and overseas caps
+    const fromSummary = getFranchiseSquadSummary(fromTeam, room.playerById);
+    const toSummary = getFranchiseSquadSummary(toTeam, room.playerById);
+
+    const offeredOverseas = offeredIds.filter((id) => room.playerById.get(id)?.isOverseas).length;
+    const requestedOverseas = requestedIds.filter((id) => room.playerById.get(id)?.isOverseas).length;
+
+    const fromNextTotal = fromSummary.totalPlayers - offeredIds.length + requestedIds.length;
+    const toNextTotal = toSummary.totalPlayers - requestedIds.length + offeredIds.length;
+    const fromNextOverseas = fromSummary.overseasCount - offeredOverseas + requestedOverseas;
+    const toNextOverseas = toSummary.overseasCount - requestedOverseas + offeredOverseas;
+
+    if (fromNextTotal > fromTeam.maxSquad) {
+      throw new Error(
+        `Trade would exceed ${FRANCHISE_MAP[fromFid].shortName}'s max squad limit (${fromTeam.maxSquad}).`
+      );
+    }
+    if (toNextTotal > toTeam.maxSquad) {
+      throw new Error(
+        `Trade would exceed ${FRANCHISE_MAP[toFid].shortName}'s max squad limit (${toTeam.maxSquad}).`
+      );
+    }
+    if (fromNextOverseas > fromTeam.maxOverseas) {
+      throw new Error(
+        `Trade would exceed ${FRANCHISE_MAP[fromFid].shortName}'s overseas limit (${fromTeam.maxOverseas}).`
+      );
+    }
+    if (toNextOverseas > toTeam.maxOverseas) {
+      throw new Error(
+        `Trade would exceed ${FRANCHISE_MAP[toFid].shortName}'s overseas limit (${toTeam.maxOverseas}).`
+      );
+    }
+  }
+
+  private transferSinglePlayer(
+    fromTeam: FranchiseState,
+    toTeam: FranchiseState,
+    playerId: string,
+    nowMs: number
+  ): void {
+    const retIdx = fromTeam.retainedPlayers.findIndex((p) => p.id === playerId);
+    if (retIdx >= 0) {
+      const [player] = fromTeam.retainedPlayers.splice(retIdx, 1);
+      toTeam.retainedPlayers.push({ ...player, retainedBy: toTeam.franchiseId });
+      return;
+    }
+
+    const boughtIdx = fromTeam.boughtPlayers.findIndex((b) => b.playerId === playerId);
+    if (boughtIdx >= 0) {
+      const [record] = fromTeam.boughtPlayers.splice(boughtIdx, 1);
+      toTeam.boughtPlayers.push({
+        ...record,
+        franchiseId: toTeam.franchiseId,
+        soldAt: nowMs,
+      });
+    }
+  }
+
+  private applyTradeDecision(
+    room: InternalRoom,
+    trade: TradeProposal,
+    decision: 'AGREE' | 'DISAGREE',
+    actorName: string,
+    actorFid: FranchiseId,
+    commentText: string,
+    nowMs: number
+  ): void {
+    if (decision === 'DISAGREE') {
+      trade.status = 'REJECTED';
+      trade.updatedAt = nowMs;
+      trade.resolvedByName = actorName;
+      if (commentText) {
+        trade.comments.push({
+          id: crypto.randomUUID(),
+          franchiseId: actorFid,
+          authorName: actorName,
+          message: commentText,
+          timestamp: nowMs,
+        });
+      }
+      this.pushFeed(room, {
+        type: 'trade',
+        franchiseId: trade.toFranchiseId,
+        message: `TRADE DECLINED: ${FRANCHISE_MAP[trade.toFranchiseId].shortName} disagreed to ${FRANCHISE_MAP[trade.fromFranchiseId].shortName}'s offer.`,
+      });
+      return;
+    }
+
+    // Re-validate atomically before executing transfer
+    this.validateTradeFeasibility(
+      room,
+      trade.fromFranchiseId,
+      trade.toFranchiseId,
+      trade.offeredPlayerIds,
+      trade.requestedPlayerIds,
+      trade.cashAdjustmentCr
+    );
+
+    const fromTeam = room.franchises[trade.fromFranchiseId];
+    const toTeam = room.franchises[trade.toFranchiseId];
+
+    for (const pid of trade.offeredPlayerIds) {
+      this.transferSinglePlayer(fromTeam, toTeam, pid, nowMs);
+    }
+    for (const pid of trade.requestedPlayerIds) {
+      this.transferSinglePlayer(toTeam, fromTeam, pid, nowMs);
+    }
+
+    fromTeam.purseRemainingCr = roundCr(fromTeam.purseRemainingCr - trade.cashAdjustmentCr);
+    toTeam.purseRemainingCr = roundCr(toTeam.purseRemainingCr + trade.cashAdjustmentCr);
+
+    trade.status = 'ACCEPTED';
+    trade.updatedAt = nowMs;
+    trade.resolvedByName = actorName;
+    if (commentText) {
+      trade.comments.push({
+        id: crypto.randomUUID(),
+        franchiseId: actorFid,
+        authorName: actorName,
+        message: commentText,
+        timestamp: nowMs,
+      });
+    }
+
+    // Cancel any other conflicting pending trades where players are no longer owned
+    const movedIds = new Set([...trade.offeredPlayerIds, ...trade.requestedPlayerIds]);
+    for (const other of room.trades) {
+      if (other.id === trade.id || other.status !== 'PENDING') continue;
+      const touchesMoved =
+        other.offeredPlayerIds.some((id) => movedIds.has(id)) ||
+        other.requestedPlayerIds.some((id) => movedIds.has(id));
+      if (touchesMoved) {
+        other.status = 'CANCELLED';
+        other.updatedAt = nowMs;
+        other.comments.push({
+          id: crypto.randomUUID(),
+          franchiseId: null,
+          authorName: 'System',
+          message: 'Auto-cancelled because one or more players were moved in another completed trade.',
+          timestamp: nowMs,
+        });
+      }
+    }
+
+    const reqNames = trade.requestedPlayerIds
+      .map((id) => room.playerById.get(id)?.name ?? id)
+      .join(', ');
+    const offNames = trade.offeredPlayerIds
+      .map((id) => room.playerById.get(id)?.name ?? id)
+      .join(', ');
+    const summaryParts: string[] = [];
+    if (offNames) summaryParts.push(`${FRANCHISE_MAP[trade.fromFranchiseId].shortName} sent ${offNames}`);
+    if (trade.cashAdjustmentCr > 0) {
+      summaryParts.push(`+ ${formatCr(trade.cashAdjustmentCr)}`);
+    } else if (trade.cashAdjustmentCr < 0) {
+      summaryParts.push(`(for ${formatCr(Math.abs(trade.cashAdjustmentCr))} cash)`);
+    }
+    this.pushFeed(room, {
+      type: 'trade',
+      franchiseId: trade.toFranchiseId,
+      message: `TRADE COMPLETED! ${FRANCHISE_MAP[trade.fromFranchiseId].shortName} acquired ${reqNames} from ${FRANCHISE_MAP[trade.toFranchiseId].shortName}${
+        summaryParts.length > 0 ? ` — ${summaryParts.join(' ')}` : ''
+      }.`,
+    });
+  }
+
+  private getPlayerEstimatedValueCr(franchise: FranchiseState, playerId: string, playerById: Map<string, AuctionPlayer>): number {
+    const ret = franchise.retainedPlayers.find((p) => p.id === playerId);
+    if (ret) return ret.retainedPriceCr ?? ret.basePriceCr;
+    const bought = franchise.boughtPlayers.find((b) => b.playerId === playerId);
+    if (bought) return bought.priceCr;
+    return playerById.get(playerId)?.basePriceCr ?? 1.0;
+  }
+
+  private maybeProcessCpuTrades(room: InternalRoom, nowMs: number): boolean {
+    let changed = false;
+    room.nextCpuTradeAtMs = null;
+
+    for (const trade of room.trades) {
+      if (trade.status !== 'PENDING') continue;
+      const targetTeam = room.franchises[trade.toFranchiseId];
+      if (!targetTeam.isCpu) continue;
+
+      const senderTeam = room.franchises[trade.fromFranchiseId];
+      const offeredVal = trade.offeredPlayerIds.reduce(
+        (sum, id) => sum + this.getPlayerEstimatedValueCr(senderTeam, id, room.playerById),
+        0
+      );
+      const requestedVal = trade.requestedPlayerIds.reduce(
+        (sum, id) => sum + this.getPlayerEstimatedValueCr(targetTeam, id, room.playerById),
+        0
+      );
+      const netIncomingToTarget = roundCr(offeredVal + trade.cashAdjustmentCr);
+
+      try {
+        this.validateTradeFeasibility(
+          room,
+          trade.fromFranchiseId,
+          trade.toFranchiseId,
+          trade.offeredPlayerIds,
+          trade.requestedPlayerIds,
+          trade.cashAdjustmentCr
+        );
+        if (netIncomingToTarget >= roundCr(requestedVal * 0.9)) {
+          this.applyTradeDecision(
+            room,
+            trade,
+            'AGREE',
+            targetTeam.ownerName ?? `${targetTeam.franchiseId} CPU`,
+            targetTeam.franchiseId,
+            'Agreed — solid squad & purse value for our roster.',
+            nowMs
+          );
+        } else {
+          const shortfall = Math.max(0.5, roundCr(requestedVal - netIncomingToTarget));
+          this.applyTradeDecision(
+            room,
+            trade,
+            'DISAGREE',
+            targetTeam.ownerName ?? `${targetTeam.franchiseId} CPU`,
+            targetTeam.franchiseId,
+            `Counter feedback: add ${formatCr(shortfall)} cash or include another core player to match value.`,
+            nowMs
+          );
+        }
+        changed = true;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'Roster constraints failed.';
+        this.applyTradeDecision(
+          room,
+          trade,
+          'DISAGREE',
+          targetTeam.ownerName ?? `${targetTeam.franchiseId} CPU`,
+          targetTeam.franchiseId,
+          `Unable to accept: ${reason}`,
+          nowMs
+        );
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  public tick(nowMs = Date.now()): void {
+    for (const room of this.rooms.values()) {
+      if (room.nextCpuTradeAtMs && nowMs >= room.nextCpuTradeAtMs) {
+        if (this.maybeProcessCpuTrades(room, nowMs)) {
+          this.onBroadcast?.(room.roomCode, this.toSnapshot(room, nowMs));
+        }
+      }
+      if (room.phase === 'LIVE') {
+        if (room.cpuAutoFill && room.nextCpuBidAtMs && nowMs >= room.nextCpuBidAtMs) {
+          this.maybeTriggerCpuBid(room, nowMs);
+        }
+        if (room.timerEndsAtMs && nowMs >= room.timerEndsAtMs) {
+          this.settleCurrentPlayer(room, nowMs);
+          this.onBroadcast?.(room.roomCode, this.toSnapshot(room, nowMs));
+        }
+      } else if (room.phase === 'RTM_DECISION' && room.rtmState) {
+        if (room.nextCpuRtmAtMs && nowMs >= room.nextCpuRtmAtMs) {
+          this.maybeTriggerCpuRtm(room, nowMs);
+          this.onBroadcast?.(room.roomCode, this.toSnapshot(room, nowMs));
+        } else if (room.timerEndsAtMs && nowMs >= room.timerEndsAtMs) {
+          this.handleRtmTimeout(room, nowMs);
+          this.onBroadcast?.(room.roomCode, this.toSnapshot(room, nowMs));
+        }
+      } else if (room.phase === 'HAMMER_RESULT') {
+        if (room.hammerEndsAtMs && nowMs >= room.hammerEndsAtMs) {
+          this.advanceToNextPlayer(room, nowMs);
+          this.onBroadcast?.(room.roomCode, this.toSnapshot(room, nowMs));
+        }
+      }
+    }
+  }
+
+  private maybeTriggerCpuRtm(room: InternalRoom, nowMs: number): void {
+    const rtm = room.rtmState;
+    const player = room.pool[room.currentPlayerIndex];
+    if (!rtm || !player) return;
+
+    room.nextCpuRtmAtMs = null;
+    const maxWilling =
+      player.setNumber <= 3
+        ? 14.5 + (player.iplCaps % 6)
+        : player.basePriceCr * 2.8;
+
+    try {
+      if (rtm.step === 'ASK_RTM') {
+        const shouldUse = rtm.currentBidCr <= maxWilling;
+        this.executeRtmDecision(
+          room,
+          rtm.formerFranchiseId,
+          shouldUse ? 'USE_RTM' : 'DECLINE_RTM',
+          undefined,
+          nowMs
+        );
+      } else if (rtm.step === 'COUNTER_RAISE') {
+        const nextOffer = getRequiredBidAmount(rtm.currentBidCr, player.basePriceCr);
+        const winner = room.franchises[rtm.highestBidderFranchiseId];
+        const canRaise =
+          nextOffer <= maxWilling &&
+          canFranchiseBid(winner, player, nextOffer, null, room.playerById).allowed;
+        this.executeRtmDecision(
+          room,
+          rtm.highestBidderFranchiseId,
+          canRaise ? 'RAISE_BID' : 'KEEP_BID',
+          canRaise ? nextOffer : undefined,
+          nowMs
+        );
+      } else if (rtm.step === 'FINAL_MATCH') {
+        const shouldMatch = rtm.currentBidCr <= maxWilling + 1.5;
+        this.executeRtmDecision(
+          room,
+          rtm.formerFranchiseId,
+          shouldMatch ? 'MATCH_RTM' : 'DECLINE_MATCH',
+          undefined,
+          nowMs
+        );
+      }
+    } catch {
+      this.handleRtmTimeout(room, nowMs);
+    }
+  }
+
+  private handleRtmTimeout(room: InternalRoom, nowMs: number): void {
+    const rtm = room.rtmState;
+    const player = room.pool[room.currentPlayerIndex];
+    if (!rtm || !player) return;
+
+    if (rtm.step === 'ASK_RTM' || rtm.step === 'FINAL_MATCH') {
+      this.finalizeSale(room, player, rtm.highestBidderFranchiseId, rtm.currentBidCr, false, nowMs);
+    } else {
+      this.finalizeSale(room, player, rtm.formerFranchiseId, rtm.currentBidCr, true, nowMs);
+    }
+  }
+
+  private maybeTriggerCpuBid(room: InternalRoom, nowMs: number): void {
+    const player = room.pool[room.currentPlayerIndex];
+    if (!player) return;
+
+    const required = getRequiredBidAmount(room.currentBidCr, player.basePriceCr);
+    // Valuation heuristic based on set tier and IPL caps
+    const maxWilling =
+      player.setNumber <= 4
+        ? 14.5 + (player.iplCaps % 6)
+        : player.setNumber <= 9
+        ? 6.5 + (player.iplCaps % 5)
+        : player.basePriceCr * 2.5 + (player.iplCaps > 10 ? 1.5 : 0.4);
+
+    if (required > maxWilling) {
+      room.nextCpuBidAtMs = null;
+      return;
+    }
+
+    const eligibleCpu = FRANCHISE_IDS.filter((fid) => {
+      const f = room.franchises[fid];
+      if (!f.isCpu) return false;
+      const check = canFranchiseBid(f, player, required, room.highestBidderFranchiseId, room.playerById);
+      return check.allowed;
+    });
+
+    if (eligibleCpu.length === 0) {
+      room.nextCpuBidAtMs = null;
+      return;
+    }
+
+    const chosenFid = eligibleCpu[Math.floor(Math.random() * eligibleCpu.length)];
+    try {
+      this.executeFranchiseBid(room, chosenFid, undefined, nowMs);
+    } catch {
+      room.nextCpuBidAtMs = null;
+    }
+  }
+
+  private settleCurrentPlayer(room: InternalRoom, nowMs: number): void {
+    const player = room.pool[room.currentPlayerIndex];
+    if (!player) {
+      room.phase = 'COMPLETED';
+      room.timerEndsAtMs = null;
+      return;
+    }
+
+    if (room.highestBidderFranchiseId && room.currentBidCr !== null) {
+      const winningFid = room.highestBidderFranchiseId;
+      const priceCr = roundCr(room.currentBidCr);
+      const formerFid = player.formerFranchiseId;
+
+      if (room.rtmCardsPerTeam > 0 && formerFid && formerFid !== winningFid) {
+        const formerTeam = room.franchises[formerFid];
+        const formerActive = Boolean(formerTeam.ownerClientId || formerTeam.isCpu);
+        if (
+          formerActive &&
+          formerTeam.rtmCardsRemaining > 0 &&
+          canFranchiseBid(formerTeam, player, priceCr, null, room.playerById).allowed
+        ) {
+          room.phase = 'RTM_DECISION';
+          room.timerEndsAtMs = nowMs + 10000;
+          room.nextCpuBidAtMs = null;
+          room.nextCpuRtmAtMs = formerTeam.isCpu ? nowMs + 1100 : null;
+          room.rtmState = {
+            playerId: player.id,
+            playerName: player.name,
+            formerFranchiseId: formerFid,
+            highestBidderFranchiseId: winningFid,
+            originalBidCr: priceCr,
+            currentBidCr: priceCr,
+            step: 'ASK_RTM',
+            usedRtm: false,
+          };
+          this.pushFeed(room, {
+            type: 'rtm',
+            franchiseId: formerFid,
+            playerId: player.id,
+            playerName: player.name,
+            amountCr: priceCr,
+            message: `RTM WINDOW! ${FRANCHISE_MAP[formerFid].shortName} (${formerTeam.rtmCardsRemaining} RTM left) can match ${formatCr(priceCr)} for ${player.name}.`,
+          });
+          return;
+        }
+      }
+
+      this.finalizeSale(room, player, winningFid, priceCr, false, nowMs);
+      return;
+    }
+
+    if (!room.unsoldIds.includes(player.id)) {
+      room.unsoldIds.push(player.id);
+    }
+    room.rtmState = null;
+    room.lastHammerResult = {
+      playerId: player.id,
+      playerName: player.name,
+      status: 'UNSOLD',
+      franchiseId: null,
+      priceCr: null,
+    };
+    this.pushFeed(room, {
+      type: 'unsold',
+      playerId: player.id,
+      playerName: player.name,
+      message: `UNSOLD: ${player.name} goes unsold at ${formatCr(player.basePriceCr)}`,
+    });
+
+    room.phase = 'HAMMER_RESULT';
+    room.timerEndsAtMs = null;
+    room.nextCpuBidAtMs = null;
+    room.nextCpuRtmAtMs = null;
+    room.hammerEndsAtMs = nowMs + 2200;
+  }
+
+  private finalizeSale(
+    room: InternalRoom,
+    player: AuctionPlayer,
+    winningFid: FranchiseId,
+    priceCr: number,
+    rtmUsed: boolean,
+    nowMs: number
+  ): void {
+    const cleanPrice = roundCr(priceCr);
+    const franchise = room.franchises[winningFid];
+    franchise.purseRemainingCr = Math.max(0, roundCr(franchise.purseRemainingCr - cleanPrice));
+    if (rtmUsed && franchise.rtmCardsRemaining > 0) {
+      franchise.rtmCardsRemaining -= 1;
+    }
+    franchise.boughtPlayers.push({
+      playerId: player.id,
+      franchiseId: winningFid,
+      priceCr: cleanPrice,
+      soldAt: nowMs,
+    });
+    if (!room.soldIds.includes(player.id)) {
+      room.soldIds.push(player.id);
+    }
+    room.unsoldIds = room.unsoldIds.filter((id) => id !== player.id);
+
+    room.rtmState = null;
+    room.lastHammerResult = {
+      playerId: player.id,
+      playerName: player.name,
+      status: 'SOLD',
+      franchiseId: winningFid,
+      priceCr: cleanPrice,
+      rtmUsed,
+    };
+    this.pushFeed(room, {
+      type: rtmUsed ? 'rtm' : 'sold',
+      franchiseId: winningFid,
+      playerId: player.id,
+      playerName: player.name,
+      amountCr: cleanPrice,
+      message: rtmUsed
+        ? `RTM MATCHED! ${player.name} returns to ${FRANCHISE_MAP[winningFid].shortName} for ${formatCr(cleanPrice)}`
+        : `SOLD! ${player.name} to ${FRANCHISE_MAP[winningFid].shortName} for ${formatCr(cleanPrice)}`,
+    });
+
+    room.phase = 'HAMMER_RESULT';
+    room.timerEndsAtMs = null;
+    room.nextCpuBidAtMs = null;
+    room.nextCpuRtmAtMs = null;
+    room.hammerEndsAtMs = nowMs + 2200;
+  }
+
+  private advanceToNextPlayer(room: InternalRoom, nowMs: number): void {
+    const prevPlayer = room.pool[room.currentPlayerIndex];
+    const effectiveTimerSec = room.isAcceleratedRound
+      ? Math.min(room.bidTimerSeconds, 8)
+      : room.bidTimerSeconds;
+
+    // Prioritize Accelerated Round nominated players
+    while (room.acceleratedQueue.length > 0) {
+      const nominatedId = room.acceleratedQueue.shift()!;
+      if (room.soldIds.includes(nominatedId)) continue;
+      const idx = room.pool.findIndex((p) => p.id === nominatedId);
+      if (idx >= 0) {
+        const nextPlayer = room.pool[idx];
+        room.currentPlayerIndex = idx;
+        room.currentBidCr = null;
+        room.highestBidderFranchiseId = null;
+        room.passedFranchiseIds.clear();
+        room.rtmState = null;
+        room.lastHammerResult = null;
+        room.hammerEndsAtMs = null;
+        room.phase = 'LIVE';
+        room.timerEndsAtMs = nowMs + effectiveTimerSec * 1000;
+        room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1100 : null;
+        this.pushFeed(room, {
+          type: 'accelerate',
+          playerId: nextPlayer.id,
+          playerName: nextPlayer.name,
+          message: `Accelerated Nomination on the block: ${nextPlayer.name} (${nextPlayer.setName})`,
+        });
+        return;
+      }
+    }
+
+    let nextIdx = room.currentPlayerIndex + 1;
+    while (nextIdx < room.pool.length && room.soldIds.includes(room.pool[nextIdx].id)) {
+      nextIdx++;
+    }
+
+    if (nextIdx >= room.pool.length) {
+      room.phase = 'COMPLETED';
+      room.hammerEndsAtMs = null;
+      room.timerEndsAtMs = null;
+      this.pushFeed(room, {
+        type: 'system',
+        message: 'Auction complete! All players have gone under the hammer.',
+      });
+      this.onPublicListChange?.();
+      return;
+    }
+
+    const nextPlayer = room.pool[nextIdx];
+    room.currentPlayerIndex = nextIdx;
+    room.currentBidCr = null;
+    room.highestBidderFranchiseId = null;
+    room.passedFranchiseIds.clear();
+    room.rtmState = null;
+    room.lastHammerResult = null;
+    room.hammerEndsAtMs = null;
+    room.phase = 'LIVE';
+    room.timerEndsAtMs = nowMs + effectiveTimerSec * 1000;
+    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1300 : null;
+
+    if (prevPlayer && nextPlayer.setNumber !== prevPlayer.setNumber) {
+      this.pushFeed(room, {
+        type: 'set',
+        message: `Now entering Set ${nextPlayer.setNumber}: ${nextPlayer.setName}`,
+      });
+    }
+  }
+
+  public getPublicRooms(): PublicRoomSummary[] {
+    const list: PublicRoomSummary[] = [];
+    for (const room of this.rooms.values()) {
+      if (room.visibility !== 'public') continue;
+      const host = room.participants.get(room.hostClientId);
+      const franchisesTaken = FRANCHISE_IDS.filter(
+        (fid) => room.franchises[fid].ownerClientId !== null
+      ).length;
+      const spectatorCount = Array.from(room.participants.values()).filter(
+        (p) => p.isSpectator && p.isConnected
+      ).length;
+      const current = room.pool[room.currentPlayerIndex];
+      list.push({
+        roomCode: room.roomCode,
+        roomName: room.roomName,
+        hostName: host?.name ?? 'Open Lobby',
+        mode: room.mode,
+        phase: room.phase,
+        franchisesTaken,
+        totalFranchises: 10,
+        spectatorCount,
+        currentSetNumber: current?.setNumber ?? 1,
+        totalSets: MODE_CONFIG[room.mode].expectedSets,
+        createdAt: room.createdAt,
+      });
+    }
+    return list.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public getSnapshot(roomCode: string): RoomSnapshot | null {
+    const room = this.rooms.get(roomCode.trim().toUpperCase());
+    return room ? this.toSnapshot(room) : null;
+  }
+
+  private toSnapshot(room: InternalRoom, nowMs = Date.now()): RoomSnapshot {
+    const timerRemainingMs =
+      room.phase === 'PAUSED'
+        ? room.pausedRemainingMs ?? room.bidTimerSeconds * 1000
+        : room.timerEndsAtMs
+        ? Math.max(0, room.timerEndsAtMs - nowMs)
+        : 0;
+
+    return {
+      roomCode: room.roomCode,
+      roomName: room.roomName,
+      mode: room.mode,
+      visibility: room.visibility,
+      phase: room.phase,
+      hostClientId: room.hostClientId,
+      totalPurseCr: room.totalPurseCr,
+      maxSquad: room.maxSquad,
+      maxOverseas: room.maxOverseas,
+      rtmCardsPerTeam: room.rtmCardsPerTeam,
+      bidTimerSeconds: room.bidTimerSeconds,
+      timerRemainingMs,
+      timerEndsAtMs: room.timerEndsAtMs,
+      serverNowMs: nowMs,
+      totalSets: MODE_CONFIG[room.mode].expectedSets,
+      totalPoolCount: room.pool.length,
+      currentPlayerIndex: room.currentPlayerIndex,
+      currentPlayer: room.pool[room.currentPlayerIndex] ?? null,
+      currentBidCr: room.currentBidCr,
+      highestBidderFranchiseId: room.highestBidderFranchiseId,
+      passedFranchiseIds: Array.from(room.passedFranchiseIds),
+      rtmState: room.rtmState,
+      lastHammerResult: room.lastHammerResult,
+      isAcceleratedRound: room.isAcceleratedRound,
+      acceleratedQueue: [...room.acceleratedQueue],
+      soldIds: room.soldIds,
+      unsoldIds: room.unsoldIds,
+      franchises: room.franchises,
+      participants: Array.from(room.participants.values()),
+      feed: room.feed.slice(0, 60),
+      trades: room.trades.slice(0, 40),
+      createdAt: room.createdAt,
+    };
+  }
+
+  private pushFeed(
+    room: InternalRoom,
+    entry: Omit<BidFeedEvent, 'id' | 'timestamp'>
+  ): void {
+    room.feed.unshift({
+      ...entry,
+      id: crypto.randomUUID(),
+      timestamp: Date.now(),
+    });
+    if (room.feed.length > 80) {
+      room.feed.length = 80;
+    }
+  }
+
+  private requireRoom(roomCode: string): InternalRoom {
+    const room = this.rooms.get(roomCode.trim().toUpperCase());
+    if (!room) throw new Error('Room not found.');
+    return room;
+  }
+
+  private requireParticipant(room: InternalRoom, clientId: string): RoomParticipant {
+    const participant = room.participants.get(clientId);
+    if (!participant) throw new Error('You are not a member of this room.');
+    return participant;
+  }
+
+  private requireHost(room: InternalRoom, clientId: string): void {
+    if (room.hostClientId !== clientId) {
+      throw new Error('Only the room host can perform this action.');
+    }
+  }
+}
