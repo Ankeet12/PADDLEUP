@@ -30,11 +30,15 @@ import type {
 
 export type { RtmAction };
 
+const DISCONNECT_GRACE_MS = 120_000;
+const CLEANUP_CHECK_INTERVAL_MS = 5_000;
+
 interface InternalRoom {
   roomCode: string;
   roomName: string;
   mode: AuctionMode;
   visibility: RoomVisibility;
+  isSeededOpen: boolean;
   phase: RoomPhase;
   hostClientId: string;
   totalPurseCr: number;
@@ -58,10 +62,12 @@ interface InternalRoom {
   unsoldIds: string[];
   franchises: Record<FranchiseId, FranchiseState>;
   participants: Map<string, RoomParticipant>;
+  disconnectedAtByClient: Map<string, number>;
   feed: BidFeedEvent[];
   trades: TradeProposal[];
   cpuAutoFill: boolean;
   createdAt: number;
+  lastActivityAtMs: number;
   nextCpuBidAtMs: number | null;
   nextCpuRtmAtMs: number | null;
   nextCpuTradeAtMs: number | null;
@@ -86,6 +92,7 @@ export class RoomManager {
   private rooms = new Map<string, InternalRoom>();
   private onBroadcast?: RoomBroadcastFn;
   private onPublicListChange?: () => void;
+  private lastCleanupAtMs = 0;
 
   constructor(options?: {
     onBroadcast?: RoomBroadcastFn;
@@ -218,11 +225,13 @@ export class RoomManager {
       });
     }
 
+    const nowMs = Date.now();
     const room: InternalRoom = {
       roomCode,
       roomName: params.roomName.trim() || `${params.hostName}'s Auction Room`,
       mode: params.mode,
       visibility: params.visibility,
+      isSeededOpen: Boolean(params.isSeededOpen),
       phase: 'LOBBY',
       hostClientId: clientId,
       totalPurseCr: rules.totalPurseCr,
@@ -246,6 +255,7 @@ export class RoomManager {
       unsoldIds: [],
       franchises,
       participants,
+      disconnectedAtByClient: new Map<string, number>(),
       feed: [
         {
           id: crypto.randomUUID(),
@@ -253,12 +263,13 @@ export class RoomManager {
           message: params.isSeededOpen
             ? `Public ${MODE_CONFIG[params.mode].label} room opened. Claim a franchise to host!`
             : `${params.hostName} created a ${params.visibility} ${MODE_CONFIG[params.mode].label} room.`,
-          timestamp: Date.now(),
+          timestamp: nowMs,
         },
       ],
       trades: [],
       cpuAutoFill: false,
-      createdAt: Date.now(),
+      createdAt: nowMs,
+      lastActivityAtMs: nowMs,
       nextCpuBidAtMs: null,
       nextCpuRtmAtMs: null,
       nextCpuTradeAtMs: null,
@@ -363,6 +374,8 @@ export class RoomManager {
       isConnected: true,
     });
 
+    room.lastActivityAtMs = Date.now();
+
     this.pushFeed(room, {
       type: 'system',
       franchiseId: assignedFranchise ?? undefined,
@@ -377,29 +390,34 @@ export class RoomManager {
     return { clientId, snapshot };
   }
 
-  public reconnectClient(roomCode: string, clientId: string): RoomSnapshot | null {
+  public reconnectClient(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot | null {
     const room = this.rooms.get(roomCode.trim().toUpperCase());
     if (!room) return null;
     const participant = room.participants.get(clientId);
     if (!participant) return null;
     participant.isConnected = true;
-    const snapshot = this.toSnapshot(room);
+    room.disconnectedAtByClient.delete(clientId);
+    room.lastActivityAtMs = nowMs;
+    const snapshot = this.toSnapshot(room, nowMs);
     this.onBroadcast?.(room.roomCode, snapshot);
+    this.onPublicListChange?.();
     return snapshot;
   }
 
-  public disconnectClient(roomCode: string, clientId: string): void {
-    const room = this.rooms.get(roomCode);
+  public disconnectClient(roomCode: string, clientId: string, nowMs = Date.now()): void {
+    const room = this.rooms.get(roomCode.trim().toUpperCase());
     if (!room) return;
     const participant = room.participants.get(clientId);
     if (!participant) return;
     participant.isConnected = false;
+    room.disconnectedAtByClient.set(clientId, nowMs);
+    room.lastActivityAtMs = nowMs;
 
     // Reassign host if host disconnected and another connected participant exists
     if (room.hostClientId === clientId) {
-      const nextHost = Array.from(room.participants.values()).find(
-        (p) => p.isConnected && !p.isSpectator
-      ) ?? Array.from(room.participants.values()).find((p) => p.isConnected);
+      const nextHost =
+        Array.from(room.participants.values()).find((p) => p.isConnected && !p.isSpectator) ??
+        Array.from(room.participants.values()).find((p) => p.isConnected);
       if (nextHost) {
         participant.isHost = false;
         nextHost.isHost = true;
@@ -411,31 +429,35 @@ export class RoomManager {
       }
     }
 
-    this.onBroadcast?.(room.roomCode, this.toSnapshot(room));
+    this.onBroadcast?.(room.roomCode, this.toSnapshot(room, nowMs));
     this.onPublicListChange?.();
   }
 
-  public leaveRoom(roomCode: string, clientId: string): void {
-    const room = this.rooms.get(roomCode);
-    if (!room) return;
-    const participant = room.participants.get(clientId);
-    if (!participant) return;
-
+  private releaseParticipantFromRoom(
+    room: InternalRoom,
+    participant: RoomParticipant,
+    feedMessage: string
+  ): void {
     if (participant.franchiseId) {
       const f = room.franchises[participant.franchiseId];
-      if (f && f.ownerClientId === clientId) {
+      if (f && f.ownerClientId === participant.clientId) {
         f.ownerClientId = null;
         f.ownerName = null;
         if (room.cpuAutoFill && room.phase !== 'LOBBY') {
           f.isCpu = true;
           f.ownerName = `${f.franchiseId} Auto-Bid`;
+        } else {
+          f.isCpu = false;
         }
       }
     }
-    room.participants.delete(clientId);
+    room.participants.delete(participant.clientId);
+    room.disconnectedAtByClient.delete(participant.clientId);
 
-    if (room.hostClientId === clientId) {
-      const nextHost = Array.from(room.participants.values()).find((p) => p.isConnected);
+    if (room.hostClientId === participant.clientId) {
+      const nextHost =
+        Array.from(room.participants.values()).find((p) => p.isConnected && !p.isSpectator) ??
+        Array.from(room.participants.values()).find((p) => p.isConnected);
       if (nextHost) {
         nextHost.isHost = true;
         room.hostClientId = nextHost.clientId;
@@ -446,16 +468,127 @@ export class RoomManager {
 
     this.pushFeed(room, {
       type: 'system',
-      message: `${participant.name} left the room.`,
+      message: feedMessage,
     });
+  }
 
-    // Clean up private rooms when empty
-    if (room.participants.size === 0 && room.visibility === 'private') {
-      this.rooms.delete(roomCode);
+  private seededRoomNeedsReset(room: InternalRoom): boolean {
+    if (room.phase !== 'LOBBY') return true;
+    if (room.hostClientId !== '') return true;
+    if (room.soldIds.length > 0 || room.unsoldIds.length > 0 || room.trades.length > 0) return true;
+    if (room.cpuAutoFill) return true;
+    return FRANCHISE_IDS.some(
+      (fid) => room.franchises[fid].ownerClientId !== null || room.franchises[fid].isCpu
+    );
+  }
+
+  private resetSeededRoom(room: InternalRoom, nowMs = Date.now()): void {
+    const defaults = clampCustomRules(room.mode, { bidTimerSeconds: 12 });
+    room.phase = 'LOBBY';
+    room.hostClientId = '';
+    room.totalPurseCr = defaults.totalPurseCr;
+    room.maxSquad = defaults.maxSquad;
+    room.maxOverseas = defaults.maxOverseas;
+    room.rtmCardsPerTeam = defaults.rtmCardsPerTeam;
+    room.bidTimerSeconds = defaults.bidTimerSeconds;
+    room.timerEndsAtMs = null;
+    room.pausedRemainingMs = null;
+    room.currentPlayerIndex = 0;
+    room.currentBidCr = null;
+    room.highestBidderFranchiseId = null;
+    room.passedFranchiseIds.clear();
+    room.rtmState = null;
+    room.lastHammerResult = null;
+    room.isAcceleratedRound = false;
+    room.acceleratedQueue = [];
+    room.soldIds = [];
+    room.unsoldIds = [];
+    room.franchises = this.buildInitialFranchises(room.mode, defaults);
+    room.participants.clear();
+    room.disconnectedAtByClient.clear();
+    room.trades = [];
+    room.cpuAutoFill = false;
+    room.nextCpuBidAtMs = null;
+    room.nextCpuRtmAtMs = null;
+    room.nextCpuTradeAtMs = null;
+    room.hammerEndsAtMs = null;
+    room.lastActivityAtMs = nowMs;
+    room.feed = [
+      {
+        id: crypto.randomUUID(),
+        type: 'system',
+        message: `Public ${MODE_CONFIG[room.mode].label} room opened. Claim a franchise to host!`,
+        timestamp: nowMs,
+      },
+    ];
+  }
+
+  public leaveRoom(roomCode: string, clientId: string, nowMs = Date.now()): void {
+    const code = roomCode.trim().toUpperCase();
+    const room = this.rooms.get(code);
+    if (!room) return;
+    const participant = room.participants.get(clientId);
+    if (!participant) return;
+
+    room.lastActivityAtMs = nowMs;
+    this.releaseParticipantFromRoom(room, participant, `${participant.name} left the room.`);
+
+    if (room.participants.size === 0) {
+      if (room.isSeededOpen) {
+        if (this.seededRoomNeedsReset(room)) {
+          this.resetSeededRoom(room, nowMs);
+        }
+      } else {
+        this.rooms.delete(code);
+      }
     } else {
-      this.onBroadcast?.(room.roomCode, this.toSnapshot(room));
+      this.onBroadcast?.(room.roomCode, this.toSnapshot(room, nowMs));
     }
     this.onPublicListChange?.();
+  }
+
+  public cleanupIdleRooms(nowMs = Date.now()): void {
+    let publicListChanged = false;
+
+    for (const [code, room] of Array.from(this.rooms.entries())) {
+      let roomChanged = false;
+      for (const participant of Array.from(room.participants.values())) {
+        if (participant.isConnected) continue;
+        const discAt = room.disconnectedAtByClient.get(participant.clientId) ?? room.lastActivityAtMs;
+        if (nowMs - discAt >= DISCONNECT_GRACE_MS) {
+          this.releaseParticipantFromRoom(
+            room,
+            participant,
+            `${participant.name} timed out and their seat was released.`
+          );
+          roomChanged = true;
+        }
+      }
+
+      if (room.participants.size === 0) {
+        if (room.isSeededOpen) {
+          if (this.seededRoomNeedsReset(room)) {
+            this.resetSeededRoom(room, nowMs);
+            publicListChanged = true;
+          }
+        } else {
+          this.rooms.delete(code);
+          publicListChanged = true;
+        }
+        continue;
+      }
+
+      if (roomChanged) {
+        this.onBroadcast?.(room.roomCode, this.toSnapshot(room, nowMs));
+        if (room.visibility === 'public') {
+          publicListChanged = true;
+        }
+      }
+    }
+
+    if (publicListChanged) {
+      this.onPublicListChange?.();
+    }
   }
 
   public selectFranchise(roomCode: string, clientId: string, franchiseId: FranchiseId | null): RoomSnapshot {
@@ -1709,6 +1842,10 @@ export class RoomManager {
   }
 
   public tick(nowMs = Date.now()): void {
+    if (nowMs - this.lastCleanupAtMs >= CLEANUP_CHECK_INTERVAL_MS) {
+      this.lastCleanupAtMs = nowMs;
+      this.cleanupIdleRooms(nowMs);
+    }
     for (const room of this.rooms.values()) {
       if (room.nextCpuTradeAtMs && nowMs >= room.nextCpuTradeAtMs) {
         if (this.maybeProcessCpuTrades(room, nowMs)) {

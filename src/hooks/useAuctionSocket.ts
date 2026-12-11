@@ -98,10 +98,16 @@ export function useAuctionSocket() {
         setConnected(true);
         setError(null);
         try {
+          const urlRoomCode = new URLSearchParams(window.location.search)
+            .get('room')
+            ?.trim()
+            .toUpperCase();
           const savedRaw = sessionStorage.getItem(STORAGE_KEY);
           if (savedRaw) {
             const saved = JSON.parse(savedRaw) as { roomCode?: string; clientId?: string };
-            if (saved.roomCode && saved.clientId) {
+            const matchesInviteOrNoInvite =
+              !urlRoomCode || saved.roomCode?.trim().toUpperCase() === urlRoomCode;
+            if (saved.roomCode && saved.clientId && matchesInviteOrNoInvite) {
               ws.send(
                 JSON.stringify({
                   type: 'room:reconnect',

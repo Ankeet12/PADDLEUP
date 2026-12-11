@@ -8,7 +8,7 @@ import {
 } from '../shared/auctionRules';
 import { FRANCHISES } from '../shared/franchises';
 import type { FranchiseId, RoomSnapshot, SavedAuctionSession } from '../shared/types';
-import { buildRoomInviteUrl } from '../utils/shareLink';
+import { buildRoomInviteUrl, copyTextToClipboard } from '../utils/shareLink';
 import { FilteredChatText } from './FilteredChatText';
 import { FranchiseCrest } from './FranchiseCrest';
 
@@ -93,17 +93,21 @@ export function LobbyView({
   const cpuFillEnabled = FRANCHISES.some((f) => room.franchises[f.id].isCpu);
   const claimedCount = FRANCHISES.filter((f) => room.franchises[f.id].ownerClientId !== null).length;
 
-  const copyCode = () => {
-    navigator.clipboard?.writeText(room.roomCode).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+  const copyCode = async () => {
+    const ok = await copyTextToClipboard(room.roomCode);
+    if (ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    }
   };
 
-  const copyInviteLink = () => {
+  const copyInviteLink = async () => {
     const inviteUrl = buildRoomInviteUrl(room.roomCode, shareOrigin);
-    navigator.clipboard?.writeText(inviteUrl).catch(() => {});
-    setLinkCopied(true);
-    setTimeout(() => setLinkCopied(false), 2000);
+    const ok = await copyTextToClipboard(inviteUrl);
+    if (ok) {
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 2000);
+    }
   };
 
   const handleChatSubmit = (e: React.FormEvent) => {

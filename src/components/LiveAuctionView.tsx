@@ -36,7 +36,7 @@ import type {
   RtmAction,
   SavedAuctionSession,
 } from '../shared/types';
-import { buildRoomInviteUrl } from '../utils/shareLink';
+import { buildRoomInviteUrl, copyTextToClipboard } from '../utils/shareLink';
 import { soundFx } from '../utils/soundFx';
 import { FilteredChatText } from './FilteredChatText';
 import { FranchiseCrest } from './FranchiseCrest';
@@ -141,11 +141,13 @@ export function LiveAuctionView({
     };
   }, []);
 
-  const copyLiveInviteLink = () => {
+  const copyLiveInviteLink = async () => {
     const inviteUrl = buildRoomInviteUrl(room.roomCode, shareOrigin);
-    navigator.clipboard?.writeText(inviteUrl).catch(() => {});
-    setLinkCopied(true);
-    setTimeout(() => setLinkCopied(false), 2000);
+    const ok = await copyTextToClipboard(inviteUrl);
+    if (ok) {
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 2000);
+    }
   };
 
   const me = room.participants.find((p) => p.clientId === clientId);

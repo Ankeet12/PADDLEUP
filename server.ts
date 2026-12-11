@@ -67,9 +67,11 @@ function applyShareMetadata(
       ? `${origin}/?room=${encodeURIComponent(snapshot.roomCode)}`
       : `${origin}/`
     : '/';
-  const imageUrl = origin
-    ? `${origin}/src/assets/images/cricket_stadium_auction_backdrop_1796821807468.jpg`
-    : '/src/assets/images/cricket_stadium_auction_backdrop_1796821807468.jpg';
+  const ogImgMatch = html.match(/<meta\s+property="og:image"\s+content="([^"]*)"\s*\/?>/i);
+  const rawImgPath =
+    ogImgMatch?.[1] || '/src/assets/images/cricket_stadium_auction_backdrop_1796821807468.jpg';
+  const imageUrl =
+    origin && rawImgPath.startsWith('/') ? `${origin}${rawImgPath}` : rawImgPath;
 
   const canonicalTag = origin
     ? `\n    <link rel="canonical" href="${escapeHtmlAttr(`${origin}/`)}" />`
@@ -135,6 +137,7 @@ const __dirname = path.dirname(__filename);
 interface SocketMeta {
   roomCode: string | null;
   clientId: string | null;
+  isAlive: boolean;
 }
 
 type ClientIncomingMessage =
@@ -249,10 +252,29 @@ async function startServer() {
     seedPublicRooms: true,
   });
 
-  // Authoritative server tick loop for auction countdowns, CPU rivals, and hammer transitions
-  setInterval(() => {
+  // Authoritative server tick loop for auction countdowns, CPU rivals, and idle room cleanup
+  const tickInterval = setInterval(() => {
     roomManager.tick(Date.now());
   }, 200);
+
+  // Keep WebSocket connections alive through reverse proxies (Render / Cloudflare ~60-100s idle timeout)
+  const heartbeatInterval = setInterval(() => {
+    for (const [ws, meta] of socketMetas.entries()) {
+      if (!meta.isAlive) {
+        ws.terminate();
+        continue;
+      }
+      meta.isAlive = false;
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.ping();
+      }
+    }
+  }, 25_000);
+
+  server.on('close', () => {
+    clearInterval(tickInterval);
+    clearInterval(heartbeatInterval);
+  });
 
   // REST API routes
   app.get('/api/health', (_req, res) => {
@@ -331,8 +353,12 @@ async function startServer() {
   });
 
   wss.on('connection', (ws) => {
-    const meta: SocketMeta = { roomCode: null, clientId: null };
+    const meta: SocketMeta = { roomCode: null, clientId: null, isAlive: true };
     socketMetas.set(ws, meta);
+
+    ws.on('pong', () => {
+      meta.isAlive = true;
+    });
 
     ws.send(
       JSON.stringify({
@@ -521,7 +547,10 @@ async function startServer() {
       try {
         const rawHtml = fs.readFileSync(path.resolve(__dirname, 'index.html'), 'utf-8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
-        res.status(200).set({ 'Content-Type': 'text/html' }).end(applyShareMetadata(transformed, req, roomManager));
+        res
+          .status(200)
+          .set({ 'Content-Type': 'text/html', 'Cache-Control': 'no-cache' })
+          .end(applyShareMetadata(transformed, req, roomManager));
       } catch (err) {
         next(err);
       }
@@ -532,7 +561,10 @@ async function startServer() {
     const prodHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf-8');
     app.use(express.static(distDir, { index: false }));
     app.get('*', (req, res) => {
-      res.status(200).set({ 'Content-Type': 'text/html' }).end(applyShareMetadata(prodHtml, req, roomManager));
+      res
+        .status(200)
+        .set({ 'Content-Type': 'text/html', 'Cache-Control': 'no-cache' })
+        .end(applyShareMetadata(prodHtml, req, roomManager));
     });
   }
 

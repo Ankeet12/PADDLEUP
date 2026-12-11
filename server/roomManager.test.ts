@@ -531,3 +531,73 @@ test('CPU rival evaluates incoming trade offers with accept or counter-feedback 
   const afterFair = manager.getSnapshot(created.roomCode)!;
   assert.equal(afterFair.trades[0].status, 'ACCEPTED');
 });
+
+test('Disconnected seat is released after 2-minute grace period and empty user-created public rooms are deleted', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'HostOne',
+    mode: 'mini_2027',
+    visibility: 'public',
+    franchiseId: 'MI',
+  });
+  const { clientId: cskId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'RivalTwo',
+    franchiseId: 'CSK',
+  });
+
+  assert.equal(manager.getPublicRooms().length, 1);
+
+  // Rival disconnects at t=10_000 -> seat stays held during grace period
+  manager.disconnectClient(created.roomCode, cskId, 10_000);
+  manager.cleanupIdleRooms(100_000); // 90s elapsed (< 120s)
+  let snap = manager.getSnapshot(created.roomCode)!;
+  assert.equal(snap.franchises.CSK.ownerClientId, cskId);
+  assert.equal(snap.participants.length, 2);
+
+  // At t=130_000 (120s elapsed) -> Rival seat is released cleanly
+  manager.cleanupIdleRooms(130_000);
+  snap = manager.getSnapshot(created.roomCode)!;
+  assert.equal(snap.franchises.CSK.ownerClientId, null);
+  assert.equal(snap.franchises.CSK.ownerName, null);
+  assert.equal(snap.participants.length, 1);
+
+  // When host explicitly leaves the empty user-created public room, it is deleted from Public Rooms
+  manager.leaveRoom(created.roomCode, hostId, 135_000);
+  assert.equal(manager.getSnapshot(created.roomCode), null);
+  assert.equal(manager.getPublicRooms().length, 0);
+});
+
+test('Seeded open public rooms reset cleanly to LOBBY when all participants leave or time out', () => {
+  const manager = new RoomManager({ seedPublicRooms: true });
+  const { clientId: player1 } = manager.joinRoom({
+    roomCode: 'IPL27M',
+    name: 'TableHost',
+    franchiseId: 'RCB',
+  });
+
+  manager.startAuction('IPL27M', player1, 1000);
+  manager.placeBid('IPL27M', player1, undefined, 2000);
+  manager.settleNow('IPL27M', player1, 2500);
+  manager.tick(5000);
+
+  let live = manager.getSnapshot('IPL27M')!;
+  assert.equal(live.phase, 'LIVE');
+  assert.equal(live.franchises.RCB.ownerClientId, player1);
+
+  // If participant leaves or times out, seeded public table resets back to fresh open LOBBY
+  manager.disconnectClient('IPL27M', player1, 10_000);
+  manager.cleanupIdleRooms(135_000);
+
+  const reset = manager.getSnapshot('IPL27M')!;
+  assert.ok(reset);
+  assert.equal(reset.phase, 'LOBBY');
+  assert.equal(reset.hostClientId, '');
+  assert.equal(reset.soldIds.length, 0);
+  assert.equal(reset.participants.length, 0);
+  assert.equal(reset.franchises.RCB.ownerClientId, null);
+
+  const summary = manager.getPublicRooms().find((r) => r.roomCode === 'IPL27M')!;
+  assert.equal(summary.phase, 'LOBBY');
+  assert.equal(summary.franchisesTaken, 0);
+});
