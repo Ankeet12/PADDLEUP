@@ -225,6 +225,13 @@ export class RoomManager {
       });
     }
 
+    for (const fid of FRANCHISE_IDS) {
+      if (!franchises[fid].ownerClientId) {
+        franchises[fid].isCpu = true;
+        franchises[fid].ownerName = `${fid} CPU Rival`;
+      }
+    }
+
     const nowMs = Date.now();
     const room: InternalRoom = {
       roomCode,
@@ -267,7 +274,7 @@ export class RoomManager {
         },
       ],
       trades: [],
-      cpuAutoFill: false,
+      cpuAutoFill: true,
       createdAt: nowMs,
       lastActivityAtMs: nowMs,
       nextCpuBidAtMs: null,
@@ -442,12 +449,13 @@ export class RoomManager {
       const f = room.franchises[participant.franchiseId];
       if (f && f.ownerClientId === participant.clientId) {
         f.ownerClientId = null;
-        f.ownerName = null;
-        if (room.cpuAutoFill && room.phase !== 'LOBBY') {
+        if (room.cpuAutoFill) {
           f.isCpu = true;
-          f.ownerName = `${f.franchiseId} Auto-Bid`;
+          f.ownerName =
+            room.phase === 'LOBBY' ? `${f.franchiseId} CPU Rival` : `${f.franchiseId} Auto-Bid`;
         } else {
           f.isCpu = false;
+          f.ownerName = null;
         }
       }
     }
@@ -476,9 +484,9 @@ export class RoomManager {
     if (room.phase !== 'LOBBY') return true;
     if (room.hostClientId !== '') return true;
     if (room.soldIds.length > 0 || room.unsoldIds.length > 0 || room.trades.length > 0) return true;
-    if (room.cpuAutoFill) return true;
+    if (!room.cpuAutoFill) return true;
     return FRANCHISE_IDS.some(
-      (fid) => room.franchises[fid].ownerClientId !== null || room.franchises[fid].isCpu
+      (fid) => room.franchises[fid].ownerClientId !== null || !room.franchises[fid].isCpu
     );
   }
 
@@ -504,10 +512,14 @@ export class RoomManager {
     room.soldIds = [];
     room.unsoldIds = [];
     room.franchises = this.buildInitialFranchises(room.mode, defaults);
+    for (const fid of FRANCHISE_IDS) {
+      room.franchises[fid].isCpu = true;
+      room.franchises[fid].ownerName = `${fid} CPU Rival`;
+    }
     room.participants.clear();
     room.disconnectedAtByClient.clear();
     room.trades = [];
-    room.cpuAutoFill = false;
+    room.cpuAutoFill = true;
     room.nextCpuBidAtMs = null;
     room.nextCpuRtmAtMs = null;
     room.nextCpuTradeAtMs = null;
@@ -608,8 +620,16 @@ export class RoomManager {
       const prev = room.franchises[participant.franchiseId];
       if (prev.ownerClientId === clientId) {
         prev.ownerClientId = null;
-        prev.ownerName = null;
-        prev.isCpu = false;
+        if (room.cpuAutoFill) {
+          prev.isCpu = true;
+          prev.ownerName =
+            room.phase === 'LOBBY'
+              ? `${prev.franchiseId} CPU Rival`
+              : `${prev.franchiseId} Auto-Bid`;
+        } else {
+          prev.isCpu = false;
+          prev.ownerName = null;
+        }
       }
     }
 
@@ -1284,6 +1304,7 @@ export class RoomManager {
       ? s.unsoldIds.filter((id) => room.playerById.has(id) && !room.soldIds.includes(id))
       : [];
 
+    room.cpuAutoFill = false;
     for (const fid of FRANCHISE_IDS) {
       const savedF = s.franchises?.[fid];
       const target = room.franchises[fid];
@@ -1294,10 +1315,15 @@ export class RoomManager {
       target.maxSquad = savedF.maxSquad ?? room.maxSquad;
       target.maxOverseas = savedF.maxOverseas ?? room.maxOverseas;
       target.rtmCardsRemaining = savedF.rtmCardsRemaining ?? room.rtmCardsPerTeam;
-      if (fid !== params.franchiseId && savedF.isCpu) {
-        target.isCpu = true;
-        target.ownerName = savedF.ownerLabel ?? `${fid} CPU Rival`;
-        room.cpuAutoFill = true;
+      if (fid !== params.franchiseId) {
+        if (savedF.isCpu) {
+          target.isCpu = true;
+          target.ownerName = savedF.ownerLabel ?? `${fid} CPU Rival`;
+          room.cpuAutoFill = true;
+        } else {
+          target.isCpu = false;
+          target.ownerName = null;
+        }
       }
     }
 

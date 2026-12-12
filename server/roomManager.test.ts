@@ -19,6 +19,9 @@ test('Room creation, multiplayer join, bidding timer reset, and hammer settlemen
   assert.equal(created.totalPoolCount, 282);
   assert.equal(created.totalSets, 39);
 
+  // Disable default CPU bots for deterministic 2-human timer settlement test
+  manager.setCpuAutoFill(created.roomCode, hostId, false);
+
   // Second owner joins as CSK
   const { clientId: rivalId, snapshot: joined } = manager.joinRoom({
     roomCode: created.roomCode,
@@ -273,6 +276,7 @@ test('Host can export a paused/saved session and resume it with full state intac
     rtmCardsPerTeam: 3,
   });
 
+  manager.setCpuAutoFill(created.roomCode, hostId, false);
   const live = manager.startAuction(created.roomCode, hostId, 1000);
   const player1 = live.currentPlayer!;
   manager.placeBid(created.roomCode, hostId, undefined, 2000);
@@ -302,6 +306,10 @@ test('Host can export a paused/saved session and resume it with full state intac
   assert.equal(resumed.snapshot.franchises.GT.boughtPlayers.length, 1);
   assert.equal(resumed.snapshot.franchises.GT.purseRemainingCr, saved.franchises.GT.purseRemainingCr);
   assert.equal(resumed.snapshot.rtmCardsPerTeam, 3);
+  assert.equal(
+    Object.values(resumed.snapshot.franchises).every((f) => !f.isCpu),
+    true
+  );
 });
 
 test('Legends + Mega Auction initializes 525 players across 45 sets, ₹140 Cr purse, 2 RTM cards, and seeds LGND27 public room', () => {
@@ -555,11 +563,12 @@ test('Disconnected seat is released after 2-minute grace period and empty user-c
   assert.equal(snap.franchises.CSK.ownerClientId, cskId);
   assert.equal(snap.participants.length, 2);
 
-  // At t=130_000 (120s elapsed) -> Rival seat is released cleanly
+  // At t=130_000 (120s elapsed) -> Rival seat is released cleanly back to CPU rival
   manager.cleanupIdleRooms(130_000);
   snap = manager.getSnapshot(created.roomCode)!;
   assert.equal(snap.franchises.CSK.ownerClientId, null);
-  assert.equal(snap.franchises.CSK.ownerName, null);
+  assert.equal(snap.franchises.CSK.isCpu, true);
+  assert.equal(snap.franchises.CSK.ownerName, 'CSK CPU Rival');
   assert.equal(snap.participants.length, 1);
 
   // When host explicitly leaves the empty user-created public room, it is deleted from Public Rooms
@@ -600,4 +609,47 @@ test('Seeded open public rooms reset cleanly to LOBBY when all participants leav
   const summary = manager.getPublicRooms().find((r) => r.roomCode === 'IPL27M')!;
   assert.equal(summary.phase, 'LOBBY');
   assert.equal(summary.franchisesTaken, 0);
+  assert.equal(Object.values(reset.franchises).every((f) => f.isCpu), true);
+});
+
+test('CPU AI bots are enabled by default in newly created and seeded rooms and can be toggled off by host', () => {
+  const manager = new RoomManager({ seedPublicRooms: true });
+
+  // Seeded public lobby starts with all 10 seats filled by CPU rivals while human taken count is 0
+  const seededSnap = manager.getSnapshot('IPL27M')!;
+  assert.equal(Object.values(seededSnap.franchises).filter((f) => f.isCpu).length, 10);
+  assert.equal(manager.getPublicRooms().find((r) => r.roomCode === 'IPL27M')?.franchisesTaken, 0);
+
+  // Newly created room fills the other 9 seats with CPU rivals automatically
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'SoloHost',
+    mode: 'mini_2027',
+    visibility: 'public',
+    franchiseId: 'MI',
+  });
+  const cpuSeats = Object.values(created.franchises).filter((f) => f.isCpu);
+  assert.equal(cpuSeats.length, 9);
+  assert.equal(created.franchises.MI.isCpu, false);
+  assert.equal(created.franchises.CSK.isCpu, true);
+  assert.equal(created.franchises.CSK.ownerName, 'CSK CPU Rival');
+  assert.equal(
+    manager.getPublicRooms().find((r) => r.roomCode === created.roomCode)?.franchisesTaken,
+    1
+  );
+
+  // Host can toggle CPU bots off in the lobby, opening all unclaimed seats
+  const toggledOff = manager.setCpuAutoFill(created.roomCode, hostId, false);
+  assert.equal(Object.values(toggledOff.franchises).every((f) => !f.isCpu), true);
+  assert.equal(toggledOff.franchises.CSK.ownerName, null);
+
+  // Host can toggle CPU bots back on and start auction; CPU rival places an auto-bid on tick
+  const toggledOn = manager.setCpuAutoFill(created.roomCode, hostId, true);
+  assert.equal(Object.values(toggledOn.franchises).filter((f) => f.isCpu).length, 9);
+
+  manager.startAuction(created.roomCode, hostId, 1000);
+  manager.tick(3000);
+  const afterCpuTick = manager.getSnapshot(created.roomCode)!;
+  assert.ok(afterCpuTick.currentBidCr !== null);
+  assert.ok(afterCpuTick.highestBidderFranchiseId !== null);
+  assert.notEqual(afterCpuTick.highestBidderFranchiseId, 'MI');
 });

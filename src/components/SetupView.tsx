@@ -253,7 +253,7 @@ export function SetupView({
               className="mt-2 max-w-2xl text-4xl font-extrabold tracking-tight text-white sm:text-5xl"
               style={{ fontFamily: 'var(--font-display)', textWrap: 'balance' }}
             >
-              Real-Time IPL Player Auction Room
+              PaddleUp — Real-Time IPL Auction Room
             </h1>
             <p className="mt-3 max-w-xl text-sm leading-relaxed text-slate-300">
               Pick one of the 10 IPL franchises, host a private room or jump into a public auction,
