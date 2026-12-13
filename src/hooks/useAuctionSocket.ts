@@ -18,6 +18,7 @@ type ServerMessage =
   | { type: 'room:session_expired'; message: string };
 
 const STORAGE_KEY = 'ipl_auction_session_v1';
+const LAST_SESSION_KEY = 'ipl_auction_last_session_v1';
 const SAVED_SESSIONS_KEY = 'ipl_saved_sessions_v1';
 
 function loadSavedSessions(): SavedAuctionSession[] {
@@ -102,7 +103,10 @@ export function useAuctionSocket() {
             .get('room')
             ?.trim()
             .toUpperCase();
-          const savedRaw = sessionStorage.getItem(STORAGE_KEY);
+          const tabRaw = sessionStorage.getItem(STORAGE_KEY);
+          const localRaw = !tabRaw ? localStorage.getItem(LAST_SESSION_KEY) : null;
+          const savedRaw = tabRaw ?? localRaw;
+          const onlyIfOffline = !tabRaw && Boolean(localRaw);
           if (savedRaw) {
             const saved = JSON.parse(savedRaw) as { roomCode?: string; clientId?: string };
             const matchesInviteOrNoInvite =
@@ -113,6 +117,7 @@ export function useAuctionSocket() {
                   type: 'room:reconnect',
                   roomCode: saved.roomCode,
                   clientId: saved.clientId,
+                  ...(onlyIfOffline ? { onlyIfOffline: true } : {}),
                 })
               );
             }
@@ -131,14 +136,13 @@ export function useAuctionSocket() {
             setClientId(msg.clientId);
             setRoom(msg.snapshot);
             setError(null);
+            const sessionPayload = JSON.stringify({
+              roomCode: msg.snapshot.roomCode,
+              clientId: msg.clientId,
+            });
             try {
-              sessionStorage.setItem(
-                STORAGE_KEY,
-                JSON.stringify({
-                  roomCode: msg.snapshot.roomCode,
-                  clientId: msg.clientId,
-                })
-              );
+              sessionStorage.setItem(STORAGE_KEY, sessionPayload);
+              localStorage.setItem(LAST_SESSION_KEY, sessionPayload);
             } catch {
               // Ignore storage quota errors
             }
@@ -154,6 +158,7 @@ export function useAuctionSocket() {
           } else if (msg.type === 'room:session_expired') {
             try {
               sessionStorage.removeItem(STORAGE_KEY);
+              localStorage.removeItem(LAST_SESSION_KEY);
             } catch {
               // Ignore
             }
@@ -236,6 +241,7 @@ export function useAuctionSocket() {
   const leaveRoom = useCallback(() => {
     try {
       sessionStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(LAST_SESSION_KEY);
     } catch {
       // Ignore
     }

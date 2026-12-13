@@ -335,25 +335,80 @@ export class RoomManager {
       throw new Error('Display name is required.');
     }
 
-    const clientId = crypto.randomUUID();
     let assignedFranchise: FranchiseId | null = null;
     let isSpectator = Boolean(params.asSpectator);
+    let replacedTakenFranchise: FranchiseId | null = null;
+
+    // Allow an offline owner in this room to immediately reclaim their team across tabs or devices
+    if (!isSpectator) {
+      const offlineMatch = Array.from(room.participants.values()).find(
+        (p) =>
+          !p.isConnected &&
+          p.franchiseId !== null &&
+          p.name.trim().toLowerCase() === cleanName.toLowerCase()
+      );
+      if (offlineMatch && offlineMatch.franchiseId) {
+        const seat = room.franchises[offlineMatch.franchiseId];
+        if (seat && seat.ownerClientId === offlineMatch.clientId) {
+          offlineMatch.isConnected = true;
+          room.disconnectedAtByClient.delete(offlineMatch.clientId);
+          room.lastActivityAtMs = Date.now();
+
+          const hasActiveHost =
+            room.hostClientId && room.participants.get(room.hostClientId)?.isConnected;
+          if (!hasActiveHost) {
+            for (const p of room.participants.values()) p.isHost = false;
+            offlineMatch.isHost = true;
+            room.hostClientId = offlineMatch.clientId;
+          }
+
+          this.pushFeed(room, {
+            type: 'system',
+            franchiseId: offlineMatch.franchiseId,
+            message: `${offlineMatch.name} reconnected to ${FRANCHISE_MAP[offlineMatch.franchiseId].shortName}.`,
+          });
+
+          const snapshot = this.toSnapshot(room);
+          this.onBroadcast?.(room.roomCode, snapshot);
+          this.onPublicListChange?.();
+          return { clientId: offlineMatch.clientId, snapshot };
+        }
+      }
+    }
+
+    const clientId = crypto.randomUUID();
 
     if (!isSpectator && params.franchiseId) {
       const target = room.franchises[params.franchiseId];
       if (!target) {
         throw new Error('Invalid franchise selected.');
       }
-      if (target.ownerClientId && !target.isCpu) {
-        throw new Error(`${FRANCHISE_MAP[params.franchiseId].name} is already claimed.`);
+      if (!target.ownerClientId || target.isCpu) {
+        target.ownerClientId = clientId;
+        target.ownerName = cleanName;
+        target.isCpu = false;
+        assignedFranchise = params.franchiseId;
+      } else {
+        // Auto-assign an open or CPU-controlled franchise if the chosen team is already taken
+        const fallbackFid = FRANCHISE_IDS.find(
+          (fid) => !room.franchises[fid].ownerClientId || room.franchises[fid].isCpu
+        );
+        if (!fallbackFid) {
+          throw new Error(
+            'All 10 franchises are currently claimed by players. Click Spectate to watch live.'
+          );
+        }
+        room.franchises[fallbackFid].ownerClientId = clientId;
+        room.franchises[fallbackFid].ownerName = cleanName;
+        room.franchises[fallbackFid].isCpu = false;
+        assignedFranchise = fallbackFid;
+        replacedTakenFranchise = params.franchiseId;
       }
-      target.ownerClientId = clientId;
-      target.ownerName = cleanName;
-      target.isCpu = false;
-      assignedFranchise = params.franchiseId;
     } else if (!isSpectator && !params.franchiseId) {
       // Auto-assign first open franchise if user didn't pick one, otherwise spectate
-      const openFid = FRANCHISE_IDS.find((fid) => !room.franchises[fid].ownerClientId || room.franchises[fid].isCpu);
+      const openFid = FRANCHISE_IDS.find(
+        (fid) => !room.franchises[fid].ownerClientId || room.franchises[fid].isCpu
+      );
       if (openFid) {
         room.franchises[openFid].ownerClientId = clientId;
         room.franchises[openFid].ownerName = cleanName;
@@ -387,7 +442,9 @@ export class RoomManager {
       type: 'system',
       franchiseId: assignedFranchise ?? undefined,
       message: assignedFranchise
-        ? `${cleanName} joined as ${FRANCHISE_MAP[assignedFranchise].shortName} owner.`
+        ? replacedTakenFranchise
+          ? `${cleanName} joined as ${FRANCHISE_MAP[assignedFranchise].shortName} owner (${FRANCHISE_MAP[replacedTakenFranchise].shortName} was already taken).`
+          : `${cleanName} joined as ${FRANCHISE_MAP[assignedFranchise].shortName} owner.`
         : `${cleanName} joined as Spectator.`,
     });
 
@@ -397,14 +454,30 @@ export class RoomManager {
     return { clientId, snapshot };
   }
 
-  public reconnectClient(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot | null {
+  public reconnectClient(
+    roomCode: string,
+    clientId: string,
+    nowMs = Date.now(),
+    options?: { onlyIfOffline?: boolean }
+  ): RoomSnapshot | null {
     const room = this.rooms.get(roomCode.trim().toUpperCase());
     if (!room) return null;
     const participant = room.participants.get(clientId);
     if (!participant) return null;
+    if (options?.onlyIfOffline && participant.isConnected) {
+      return null;
+    }
     participant.isConnected = true;
     room.disconnectedAtByClient.delete(clientId);
     room.lastActivityAtMs = nowMs;
+
+    const hasActiveHost = room.hostClientId && room.participants.get(room.hostClientId)?.isConnected;
+    if (!hasActiveHost && !participant.isSpectator) {
+      for (const p of room.participants.values()) p.isHost = false;
+      participant.isHost = true;
+      room.hostClientId = participant.clientId;
+    }
+
     const snapshot = this.toSnapshot(room, nowMs);
     this.onBroadcast?.(room.roomCode, snapshot);
     this.onPublicListChange?.();

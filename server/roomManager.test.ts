@@ -672,3 +672,53 @@ test('CPU AI bots are enabled by default in newly created and seeded rooms and c
   assert.equal(chatEvent?.franchiseId, 'MI');
   assert.equal(chatEvent?.ownerName, 'SoloHost');
 });
+
+test('Mid-game join auto-assigns an open CPU team if chosen team is taken, and offline owners reclaim their exact team by name or reconnect', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'HostAryan',
+    mode: 'mini_2027',
+    visibility: 'public',
+    franchiseId: 'MI',
+  });
+
+  manager.startAuction(created.roomCode, hostId, 1000);
+
+  // Vikram joins mid-game leaving default MI selected -> auto-assigned to CSK (replacing CSK CPU bot)
+  const { clientId: vikramId, snapshot: joinedLive } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Vikram',
+    franchiseId: 'MI',
+  });
+  assert.equal(joinedLive.franchises.MI.ownerClientId, hostId);
+  assert.equal(joinedLive.franchises.CSK.ownerClientId, vikramId);
+  assert.equal(joinedLive.franchises.CSK.isCpu, false);
+  assert.equal(joinedLive.franchises.CSK.ownerName, 'Vikram');
+
+  // Calling reconnectClient with onlyIfOffline while Vikram is online does not hijack
+  assert.equal(
+    manager.reconnectClient(created.roomCode, vikramId, 2000, { onlyIfOffline: true }),
+    null
+  );
+
+  // Vikram closes tab -> marked offline while CSK seat stays reserved
+  manager.disconnectClient(created.roomCode, vikramId, 3000);
+  const offlineSnap = manager.getSnapshot(created.roomCode)!;
+  assert.equal(offlineSnap.participants.find((p) => p.clientId === vikramId)?.isConnected, false);
+
+  // Vikram rejoins from another device/tab using matching name (even with default MI selected) -> reclaims CSK
+  const reclaimed = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'vikram',
+    franchiseId: 'MI',
+  });
+  assert.equal(reclaimed.clientId, vikramId);
+  assert.equal(reclaimed.snapshot.franchises.CSK.ownerClientId, vikramId);
+  assert.equal(reclaimed.snapshot.participants.find((p) => p.clientId === vikramId)?.isConnected, true);
+
+  // Calling reconnectClient with onlyIfOffline works when offline
+  manager.disconnectClient(created.roomCode, vikramId, 4000);
+  const restored = manager.reconnectClient(created.roomCode, vikramId, 5000, { onlyIfOffline: true });
+  assert.ok(restored);
+  assert.equal(restored.participants.find((p) => p.clientId === vikramId)?.isConnected, true);
+});

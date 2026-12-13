@@ -167,7 +167,7 @@ type ClientIncomingMessage =
       franchiseId: FranchiseId | null;
       asSpectator?: boolean;
     }
-  | { type: 'room:reconnect'; roomCode: string; clientId: string }
+  | { type: 'room:reconnect'; roomCode: string; clientId: string; onlyIfOffline?: boolean }
   | { type: 'room:select_franchise'; franchiseId: FranchiseId | null }
   | { type: 'room:toggle_cpu_fill'; enabled: boolean }
   | { type: 'room:set_timer'; seconds: number }
@@ -296,6 +296,18 @@ async function startServer() {
     res.json({ mode, players: getPoolForMode(mode) });
   });
 
+  app.get('/api/promo-video', (_req, res) => {
+    const promoPath = path.resolve(
+      __dirname,
+      '.aistudio/artifacts/computer_use/paddleup_reddit_promo.mp4'
+    );
+    if (!fs.existsSync(promoPath)) {
+      res.status(404).json({ error: 'Promo video not found.' });
+      return;
+    }
+    res.download(promoPath, 'paddleup_reddit_promo.mp4');
+  });
+
   // Google Play Store Trusted Web Activity (TWA) Digital Asset Links endpoint
   app.get('/.well-known/assetlinks.json', (_req, res) => {
     const packageName = process.env.ANDROID_PACKAGE_NAME?.trim();
@@ -414,7 +426,12 @@ async function startServer() {
             break;
           }
           case 'room:reconnect': {
-            const snapshot = roomManager.reconnectClient(msg.roomCode, msg.clientId);
+            const snapshot = roomManager.reconnectClient(
+              msg.roomCode,
+              msg.clientId,
+              Date.now(),
+              { onlyIfOffline: Boolean(msg.onlyIfOffline) }
+            );
             if (snapshot) {
               meta.roomCode = snapshot.roomCode;
               meta.clientId = msg.clientId;
@@ -426,12 +443,17 @@ async function startServer() {
                 })
               );
             } else {
-              ws.send(
-                JSON.stringify({
-                  type: 'room:session_expired',
-                  message: 'Previous room session expired.',
-                })
-              );
+              const existingParticipant = roomManager
+                .getSnapshot(msg.roomCode)
+                ?.participants.find((p) => p.clientId === msg.clientId);
+              if (!(msg.onlyIfOffline && existingParticipant?.isConnected)) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'room:session_expired',
+                    message: 'Previous room session expired.',
+                  })
+                );
+              }
             }
             break;
           }
