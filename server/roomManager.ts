@@ -1371,6 +1371,7 @@ export class RoomManager {
 
     this.pushFeed(room, {
       type: 'chat',
+      clientId: participant.clientId,
       franchiseId: participant.franchiseId ?? undefined,
       ownerName: participant.name,
       message: clean,

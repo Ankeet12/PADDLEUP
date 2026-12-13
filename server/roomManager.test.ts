@@ -664,4 +664,11 @@ test('CPU AI bots are enabled by default in newly created and seeded rooms and c
   assert.ok(afterCpuTick.currentBidCr !== null);
   assert.ok(afterCpuTick.highestBidderFranchiseId !== null);
   assert.notEqual(afterCpuTick.highestBidderFranchiseId, 'MI');
+
+  // Chat messages preserve sender clientId and franchise metadata
+  const afterChat = manager.addChatMessage(created.roomCode, hostId, 'Good luck everyone!');
+  const chatEvent = afterChat.feed.find((ev) => ev.type === 'chat');
+  assert.equal(chatEvent?.clientId, hostId);
+  assert.equal(chatEvent?.franchiseId, 'MI');
+  assert.equal(chatEvent?.ownerName, 'SoloHost');
 });

@@ -7,6 +7,7 @@ import {
   FastForward,
   Gavel,
   Link2,
+  MessageSquare,
   Pause,
   Play,
   Plus,
@@ -17,6 +18,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -31,6 +33,7 @@ import {
 import { FRANCHISES, FRANCHISE_MAP } from '../shared/franchises';
 import type {
   AuctionPlayer,
+  BidFeedEvent,
   FranchiseId,
   PlayerRole,
   RoomSnapshot,
@@ -123,6 +126,8 @@ export function LiveAuctionView({
   const [setFilter, setSetFilter] = useState<number | 'ALL'>('ALL');
   const [feedFilter, setFeedFilter] = useState<'all' | 'chat' | 'bids' | 'trades'>('all');
   const [chatText, setChatText] = useState('');
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const [chatPopup, setChatPopup] = useState<BidFeedEvent | null>(null);
   const [muted, setMuted] = useState(soundFx.muted);
   const [linkCopied, setLinkCopied] = useState(false);
   const [shareOrigin, setShareOrigin] = useState<string | null>(null);
@@ -162,6 +167,8 @@ export function LiveAuctionView({
 
   const barRef = useRef<HTMLDivElement | null>(null);
   const timerLabelRef = useRef<HTMLSpanElement | null>(null);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
+  const seenChatIdsRef = useRef<Set<string> | null>(null);
   const clockOffsetRef = useRef<number>(0);
   const prevBidRef = useRef<number | null>(room.currentBidCr);
   const prevHammerIdRef = useRef<string | null>(null);
@@ -175,6 +182,58 @@ export function LiveAuctionView({
   const incomingPendingTradesCount = room.trades.filter(
     (t) => t.status === 'PENDING' && me?.franchiseId && t.toFranchiseId === me.franchiseId
   ).length;
+  const isViewingChat = sideTab === 'feed' && (feedFilter === 'all' || feedFilter === 'chat');
+
+  const openChatFromNotification = () => {
+    setSideTab('feed');
+    if (feedFilter === 'bids' || feedFilter === 'trades') {
+      setFeedFilter('chat');
+    }
+    setUnreadChatCount(0);
+    setChatPopup(null);
+    setTimeout(() => {
+      chatInputRef.current?.focus();
+    }, 40);
+  };
+
+  useEffect(() => {
+    if (isViewingChat) {
+      setUnreadChatCount(0);
+      setChatPopup(null);
+    }
+  }, [isViewingChat]);
+
+  useEffect(() => {
+    const chatEvents = room.feed.filter((ev) => ev.type === 'chat');
+    if (seenChatIdsRef.current === null) {
+      seenChatIdsRef.current = new Set(chatEvents.map((ev) => ev.id));
+      return;
+    }
+
+    const unseen = chatEvents.filter((ev) => !seenChatIdsRef.current!.has(ev.id));
+    if (unseen.length === 0) return;
+
+    for (const ev of unseen) {
+      seenChatIdsRef.current.add(ev.id);
+    }
+
+    const incomingFromOthers = unseen.filter((ev) =>
+      ev.clientId ? ev.clientId !== clientId : ev.ownerName !== me?.name
+    );
+    if (incomingFromOthers.length > 0 && !isViewingChat) {
+      setUnreadChatCount((prev) => prev + incomingFromOthers.length);
+      setChatPopup(incomingFromOthers[0]);
+      soundFx.playChatAlert();
+    }
+  }, [room.feed, clientId, me?.name, isViewingChat]);
+
+  useEffect(() => {
+    if (!chatPopup) return;
+    const timer = window.setTimeout(() => {
+      setChatPopup(null);
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [chatPopup]);
 
   useEffect(() => {
     if (me?.franchiseId) {
@@ -645,6 +704,31 @@ export function LiveAuctionView({
             <ArrowLeftRight className="h-3.5 w-3.5 text-amber-400" />
             <span>
               Trades{incomingPendingTradesCount > 0 ? ` (${incomingPendingTradesCount})` : ''}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="live-open-chat-btn"
+            onClick={openChatFromNotification}
+            title="Open room chat & auction log"
+            className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors ${
+              unreadChatCount > 0
+                ? 'border-amber-500/80 bg-amber-500/15 text-amber-300'
+                : sideTab === 'feed'
+                ? 'border-amber-500/60 bg-slate-800 text-white'
+                : 'border-slate-700 bg-[#0B111E] text-slate-300 hover:border-amber-500 hover:text-white'
+            }`}
+          >
+            {unreadChatCount > 0 && (
+              <span
+                aria-hidden="true"
+                className="h-2 w-2 animate-pulse rounded-full bg-rose-500"
+              />
+            )}
+            <MessageSquare className="h-3.5 w-3.5 text-amber-400" />
+            <span>
+              Chat{unreadChatCount > 0 ? ` (${unreadChatCount})` : ''}
             </span>
           </button>
 
@@ -1333,14 +1417,30 @@ export function LiveAuctionView({
             <button
               type="button"
               data-testid="side-tab-feed"
-              onClick={() => setSideTab('feed')}
-              className={`cursor-pointer whitespace-nowrap rounded-lg py-2 text-xs font-bold transition-colors ${
+              onClick={() => {
+                setSideTab('feed');
+                if (feedFilter !== 'bids' && feedFilter !== 'trades') {
+                  setUnreadChatCount(0);
+                  setChatPopup(null);
+                }
+              }}
+              className={`inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg py-2 text-xs font-bold transition-colors ${
                 sideTab === 'feed'
                   ? 'bg-slate-800 text-white'
+                  : unreadChatCount > 0
+                  ? 'bg-amber-500/15 text-amber-300 hover:text-amber-200'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              Log & Chat
+              {unreadChatCount > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="h-2 w-2 animate-pulse rounded-full bg-rose-500"
+                />
+              )}
+              <span>
+                Log & Chat{unreadChatCount > 0 ? ` (${unreadChatCount})` : ''}
+              </span>
             </button>
           </div>
 
@@ -1716,6 +1816,7 @@ export function LiveAuctionView({
 
                 <form onSubmit={handleChatSubmit} className="flex gap-2">
                   <input
+                    ref={chatInputRef}
                     type="text"
                     data-testid="live-chat-input"
                     value={chatText}
@@ -1737,6 +1838,55 @@ export function LiveAuctionView({
           </div>
         </aside>
       </div>
+
+      {chatPopup && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="live-chat-popup"
+          className="fixed bottom-5 right-5 z-40 w-[min(360px,calc(100vw-2rem))] rounded-xl border border-amber-500/70 bg-[#131C2E]/95 p-4 shadow-2xl shadow-black/70 backdrop-blur-md"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                aria-hidden="true"
+                className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-rose-500"
+              />
+              <MessageSquare className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span className="truncate text-xs font-bold text-amber-300">
+                <FilteredChatText text={chatPopup.ownerName ?? 'Room Chat'} blurSwears={blurSwears} />
+                {chatPopup.franchiseId ? ` (${chatPopup.franchiseId})` : ''}
+              </span>
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss chat notification"
+              onClick={() => setChatPopup(null)}
+              className="cursor-pointer rounded p-0.5 text-slate-400 transition-colors hover:bg-slate-800 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <p className="mt-2 line-clamp-2 text-xs text-slate-100">
+            <FilteredChatText text={chatPopup.message} blurSwears={blurSwears} />
+          </p>
+          <div className="mt-3 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-400">
+              {unreadChatCount > 1
+                ? `${unreadChatCount} unread room messages`
+                : 'New message in room chat'}
+            </span>
+            <button
+              type="button"
+              data-testid="live-chat-popup-open-btn"
+              onClick={openChatFromNotification}
+              className="cursor-pointer whitespace-nowrap rounded-md bg-amber-500 px-3 py-1 text-[11px] font-bold text-slate-950 transition-colors hover:bg-amber-400"
+            >
+              Open Chat
+            </button>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

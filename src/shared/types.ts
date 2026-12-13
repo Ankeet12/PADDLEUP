@@ -91,6 +91,7 @@ export interface RoomParticipant {
 export interface BidFeedEvent {
   id: string;
   type: 'bid' | 'sold' | 'unsold' | 'set' | 'system' | 'chat' | 'rtm' | 'accelerate' | 'trade';
+  clientId?: string;
   franchiseId?: FranchiseId;
   playerId?: string;
   playerName?: string;
