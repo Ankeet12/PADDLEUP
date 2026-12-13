@@ -556,15 +556,27 @@ test('Disconnected seat is released after 2-minute grace period and empty user-c
 
   assert.equal(manager.getPublicRooms().length, 1);
 
-  // Rival disconnects at t=10_000 -> seat stays held during grace period
+  // Rival disconnects at t=10_000 -> marked offline, seat stays held during grace period
   manager.disconnectClient(created.roomCode, cskId, 10_000);
-  manager.cleanupIdleRooms(100_000); // 90s elapsed (< 120s)
+  const offlineSnap = manager.getSnapshot(created.roomCode)!;
+  assert.equal(offlineSnap.participants.find((p) => p.clientId === cskId)?.isConnected, false);
+  assert.equal(offlineSnap.participants.find((p) => p.clientId === hostId)?.isConnected, true);
+
+  // Rival reconnects -> marked online again without mutating earlier offlineSnap
+  const reconnectedSnap = manager.reconnectClient(created.roomCode, cskId, 15_000)!;
+  assert.equal(reconnectedSnap.participants.find((p) => p.clientId === cskId)?.isConnected, true);
+  assert.equal(offlineSnap.participants.find((p) => p.clientId === cskId)?.isConnected, false);
+
+  // Rival disconnects again at t=16_000 -> seat stays held < 120s
+  manager.disconnectClient(created.roomCode, cskId, 16_000);
+  manager.cleanupIdleRooms(100_000); // 84s elapsed (< 120s)
   let snap = manager.getSnapshot(created.roomCode)!;
   assert.equal(snap.franchises.CSK.ownerClientId, cskId);
   assert.equal(snap.participants.length, 2);
+  assert.equal(snap.participants.find((p) => p.clientId === cskId)?.isConnected, false);
 
-  // At t=130_000 (120s elapsed) -> Rival seat is released cleanly back to CPU rival
-  manager.cleanupIdleRooms(130_000);
+  // At t=140_000 (>= 120s elapsed since t=16_000) -> Rival seat is released cleanly back to CPU rival
+  manager.cleanupIdleRooms(140_000);
   snap = manager.getSnapshot(created.roomCode)!;
   assert.equal(snap.franchises.CSK.ownerClientId, null);
   assert.equal(snap.franchises.CSK.isCpu, true);

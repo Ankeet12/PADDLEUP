@@ -2271,7 +2271,7 @@ export class RoomManager {
       soldIds: room.soldIds,
       unsoldIds: room.unsoldIds,
       franchises: room.franchises,
-      participants: Array.from(room.participants.values()),
+      participants: Array.from(room.participants.values()).map((p) => ({ ...p })),
       feed: room.feed.slice(0, 60),
       trades: room.trades.slice(0, 40),
       createdAt: room.createdAt,

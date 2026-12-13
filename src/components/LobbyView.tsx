@@ -92,6 +92,8 @@ export function LobbyView({
   const modeCfg = MODE_CONFIG[room.mode];
   const cpuFillEnabled = FRANCHISES.some((f) => room.franchises[f.id].isCpu);
   const claimedCount = FRANCHISES.filter((f) => room.franchises[f.id].ownerClientId !== null).length;
+  const onlineParticipantsCount = room.participants.filter((p) => p.isConnected).length;
+  const participantById = new Map(room.participants.map((p) => [p.clientId, p]));
 
   const copyCode = async () => {
     const ok = await copyTextToClipboard(room.roomCode);
@@ -272,6 +274,11 @@ export function LobbyView({
               const fState = room.franchises[info.id];
               const isMine = me?.franchiseId === info.id;
               const isTakenByOther = Boolean(fState.ownerClientId && fState.ownerClientId !== clientId);
+              const ownerParticipant =
+                fState.ownerClientId && !fState.isCpu
+                  ? participantById.get(fState.ownerClientId)
+                  : undefined;
+              const isOwnerOnline = ownerParticipant ? ownerParticipant.isConnected : true;
 
               return (
                 <div
@@ -295,17 +302,35 @@ export function LobbyView({
                         <span aria-hidden="true">·</span>
                         <span>{fState.retainedPlayers.length} retained</span>
                       </div>
-                      <div className="mt-1 truncate text-xs">
+                      <div className="mt-1 flex items-center gap-1.5 truncate text-xs">
                         {isMine ? (
                           <span className="font-semibold text-emerald-400">
                             Your Franchise ({me?.name})
                           </span>
                         ) : fState.ownerName ? (
-                          <span className={fState.isCpu ? 'text-sky-400' : 'text-slate-200'}>
+                          <span
+                            className={`truncate ${fState.isCpu ? 'text-sky-400' : 'text-slate-200'}`}
+                          >
                             Owner: {fState.ownerName}
                           </span>
                         ) : (
                           <span className="text-slate-500">Open Seat</span>
+                        )}
+                        {fState.ownerClientId && !fState.isCpu && (
+                          <span
+                            data-testid={`lobby-seat-presence-${info.id}`}
+                            className={`inline-flex shrink-0 items-center gap-1 font-medium ${
+                              isOwnerOnline ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                isOwnerOnline ? 'bg-emerald-400' : 'bg-rose-400'
+                              }`}
+                            />
+                            {isOwnerOnline ? 'Online' : 'Offline'}
+                          </span>
                         )}
                       </div>
                     </div>
@@ -513,23 +538,42 @@ export function LobbyView({
               >
                 Room Roster
               </h3>
-              <span className="flex items-center gap-1 text-xs tabular-nums text-slate-400">
+              <span
+                data-testid="lobby-online-count"
+                className="flex items-center gap-1.5 text-xs tabular-nums text-emerald-400"
+              >
                 <Users className="h-3.5 w-3.5" />
-                {room.participants.length}
+                {onlineParticipantsCount}/{room.participants.length} Online
               </span>
             </div>
-            <ul className="mt-3 space-y-2 max-h-40 overflow-y-auto">
+            <ul className="mt-3 max-h-44 space-y-2 overflow-y-auto">
               {room.participants.map((p) => (
                 <li
                   key={p.clientId}
-                  className="flex items-center justify-between rounded-lg bg-[#0B111E]/80 px-3 py-2 text-xs"
+                  data-testid={`lobby-roster-user-${p.clientId}`}
+                  className="flex items-center justify-between gap-2 rounded-lg bg-[#0B111E]/80 px-3 py-2 text-xs"
                 >
-                  <span className="font-medium text-slate-200">
-                    {p.name}
-                    {p.isHost ? ' (Host)' : ''}
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        p.isConnected ? 'bg-emerald-400' : 'bg-rose-400'
+                      }`}
+                    />
+                    <span
+                      className={`truncate font-medium ${
+                        p.isConnected ? 'text-slate-200' : 'text-slate-400'
+                      }`}
+                    >
+                      {p.name}
+                      {p.isHost ? ' (Host)' : ''}
+                    </span>
                   </span>
-                  <span className="font-mono text-slate-400">
-                    {p.franchiseId ?? 'Spectator'}
+                  <span className="flex shrink-0 items-center gap-2 font-mono">
+                    <span className="text-slate-400">{p.franchiseId ?? 'Spectator'}</span>
+                    <span className={p.isConnected ? 'text-emerald-400' : 'text-rose-400'}>
+                      {p.isConnected ? 'Online' : 'Offline'}
+                    </span>
                   </span>
                 </li>
               ))}

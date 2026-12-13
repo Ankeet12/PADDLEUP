@@ -14,6 +14,7 @@ import {
   Send,
   ShieldCheck,
   SkipForward,
+  Users,
   Volume2,
   VolumeX,
   Zap,
@@ -152,6 +153,11 @@ export function LiveAuctionView({
 
   const me = room.participants.find((p) => p.clientId === clientId);
   const myFranchise = me?.franchiseId ? room.franchises[me.franchiseId] : null;
+  const onlineParticipantsCount = room.participants.filter((p) => p.isConnected).length;
+  const participantById = useMemo(
+    () => new Map(room.participants.map((p) => [p.clientId, p])),
+    [room.participants]
+  );
   const [xiFranchiseId, setXiFranchiseId] = useState<FranchiseId>(me?.franchiseId ?? 'MI');
 
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -488,6 +494,11 @@ export function LiveAuctionView({
             {FRANCHISES.map((f) => {
               const fState = room.franchises[f.id];
               const summary = getFranchiseSquadSummary(fState, playerById);
+              const ownerParticipant =
+                fState.ownerClientId && !fState.isCpu
+                  ? participantById.get(fState.ownerClientId)
+                  : undefined;
+              const isOwnerOnline = ownerParticipant ? ownerParticipant.isConnected : true;
               return (
                 <button
                   key={f.id}
@@ -499,8 +510,23 @@ export function LiveAuctionView({
                     <FranchiseCrest franchiseId={f.id} size="sm" />
                     <div className="min-w-0">
                       <div className="truncate text-sm font-bold text-white">{f.shortName}</div>
-                      <div className="truncate text-[11px] text-slate-400">
-                        {fState.ownerName ?? 'Open'}
+                      <div className="flex items-center gap-1.5 truncate text-[11px] text-slate-400">
+                        <span className="truncate">{fState.ownerName ?? 'Open'}</span>
+                        {fState.ownerClientId && !fState.isCpu && (
+                          <span
+                            className={`inline-flex shrink-0 items-center gap-1 font-medium ${
+                              isOwnerOnline ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                isOwnerOnline ? 'bg-emerald-400' : 'bg-rose-400'
+                              }`}
+                            />
+                            {isOwnerOnline ? 'Online' : 'Offline'}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -553,6 +579,19 @@ export function LiveAuctionView({
             · Player {Math.min(room.currentPlayerIndex + 1, room.totalPoolCount)}/{room.totalPoolCount}{' '}
             ({room.soldIds.length} Sold)
           </span>
+          <button
+            type="button"
+            data-testid="live-online-users-btn"
+            onClick={() => setSideTab('franchises')}
+            title="View online/offline status for everyone in the room"
+            className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap font-mono tabular-nums text-emerald-400 transition-colors hover:text-emerald-300"
+          >
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span aria-hidden="true" className="h-2 w-2 rounded-full bg-emerald-400" />
+            <span>
+              {onlineParticipantsCount}/{room.participants.length} Online
+            </span>
+          </button>
         </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1307,64 +1346,147 @@ export function LiveAuctionView({
 
           <div className="flex-1 p-4">
             {sideTab === 'franchises' && (
-              <div className="space-y-1.5">
-                {FRANCHISES.map((f) => {
-                  const fState = room.franchises[f.id];
-                  const summary = getFranchiseSquadSummary(fState, playerById);
-                  const isLeading = room.highestBidderFranchiseId === f.id;
-                  const isMine = me?.franchiseId === f.id;
+              <div className="space-y-4">
+                <div className="space-y-1.5">
+                  {FRANCHISES.map((f) => {
+                    const fState = room.franchises[f.id];
+                    const summary = getFranchiseSquadSummary(fState, playerById);
+                    const isLeading = room.highestBidderFranchiseId === f.id;
+                    const isMine = me?.franchiseId === f.id;
+                    const ownerParticipant =
+                      fState.ownerClientId && !fState.isCpu
+                        ? participantById.get(fState.ownerClientId)
+                        : undefined;
+                    const isOwnerOnline = ownerParticipant ? ownerParticipant.isConnected : true;
 
-                  return (
-                    <div
-                      key={f.id}
-                      className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2 transition-colors ${
-                        isLeading
-                          ? 'border-emerald-500/80 bg-emerald-950/30'
-                          : isMine
-                          ? 'border-amber-500/70 bg-amber-500/10'
-                          : 'border-slate-800 bg-[#0B111E]/70'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onInspectFranchise(f.id)}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left"
+                    return (
+                      <div
+                        key={f.id}
+                        className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2 transition-colors ${
+                          isLeading
+                            ? 'border-emerald-500/80 bg-emerald-950/30'
+                            : isMine
+                            ? 'border-amber-500/70 bg-amber-500/10'
+                            : 'border-slate-800 bg-[#0B111E]/70'
+                        }`}
                       >
-                        <FranchiseCrest franchiseId={f.id} size="sm" />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate text-xs font-bold text-white">
-                              {f.shortName}
-                            </span>
-                            <span className="truncate text-[11px] text-slate-400">
-                              {fState.ownerName ? `· ${fState.ownerName}` : '· Open'}
-                            </span>
+                        <button
+                          type="button"
+                          onClick={() => onInspectFranchise(f.id)}
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left"
+                        >
+                          <FranchiseCrest franchiseId={f.id} size="sm" />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-xs font-bold text-white">
+                                {f.shortName}
+                              </span>
+                              <span
+                                className={`truncate text-[11px] ${
+                                  fState.isCpu ? 'text-sky-400' : 'text-slate-400'
+                                }`}
+                              >
+                                {fState.ownerName ? `· ${fState.ownerName}` : '· Open'}
+                              </span>
+                              {fState.ownerClientId && !fState.isCpu && (
+                                <span
+                                  data-testid={`live-seat-presence-${f.id}`}
+                                  title={
+                                    isOwnerOnline
+                                      ? 'Owner is online'
+                                      : 'Owner is offline (seat held for reconnect)'
+                                  }
+                                  className={`inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold ${
+                                    isOwnerOnline ? 'text-emerald-400' : 'text-rose-400'
+                                  }`}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={`h-1.5 w-1.5 rounded-full ${
+                                      isOwnerOnline ? 'bg-emerald-400' : 'bg-rose-400'
+                                    }`}
+                                  />
+                                  {isOwnerOnline ? 'Online' : 'Offline'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-400">
+                              Squad {summary.totalPlayers}/{fState.maxSquad} · OS{' '}
+                              {summary.overseasCount}/{fState.maxOverseas}
+                              {room.rtmCardsPerTeam > 0 ? ` · ${fState.rtmCardsRemaining} RTM` : ''}
+                            </div>
                           </div>
-                          <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-400">
-                            Squad {summary.totalPlayers}/{fState.maxSquad} · OS{' '}
-                            {summary.overseasCount}/{fState.maxOverseas}
-                            {room.rtmCardsPerTeam > 0 ? ` · ${fState.rtmCardsRemaining} RTM` : ''}
-                          </div>
-                        </div>
-                      </button>
+                        </button>
 
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span className="font-mono text-xs font-bold tabular-nums text-amber-400">
-                          {formatCr(summary.purseRemainingCr)}
-                        </span>
-                        {!fState.ownerClientId && !me?.franchiseId && (
-                          <button
-                            type="button"
-                            onClick={() => onSelectFranchise(f.id)}
-                            className="cursor-pointer rounded bg-slate-800 px-2 py-1 text-[11px] font-semibold text-white hover:bg-amber-500 hover:text-slate-950"
-                          >
-                            Claim
-                          </button>
-                        )}
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="font-mono text-xs font-bold tabular-nums text-amber-400">
+                            {formatCr(summary.purseRemainingCr)}
+                          </span>
+                          {!fState.ownerClientId && !me?.franchiseId && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectFranchise(f.id)}
+                              className="cursor-pointer rounded bg-slate-800 px-2 py-1 text-[11px] font-semibold text-white hover:bg-amber-500 hover:text-slate-950"
+                            >
+                              Claim
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
+
+                {/* Live Room Users Presence Roster */}
+                <div
+                  data-testid="live-room-users"
+                  className="border-t border-slate-800 pt-3"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="flex items-center gap-1.5 font-bold text-slate-200">
+                      <Users className="h-3.5 w-3.5 text-slate-400" />
+                      Users in Room
+                    </span>
+                    <span
+                      data-testid="live-room-online-count"
+                      className="font-mono tabular-nums text-emerald-400"
+                    >
+                      {onlineParticipantsCount}/{room.participants.length} Online
+                    </span>
+                  </div>
+                  <ul className="mt-2 max-h-36 space-y-1.5 overflow-y-auto pr-0.5">
+                    {room.participants.map((p) => (
+                      <li
+                        key={p.clientId}
+                        data-testid={`live-roster-user-${p.clientId}`}
+                        className="flex items-center justify-between gap-2 rounded-md border border-slate-800/80 bg-[#0B111E]/70 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span
+                            aria-hidden="true"
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              p.isConnected ? 'bg-emerald-400' : 'bg-rose-400'
+                            }`}
+                          />
+                          <span
+                            className={`truncate font-medium ${
+                              p.isConnected ? 'text-slate-200' : 'text-slate-400'
+                            }`}
+                          >
+                            {p.name}
+                            {p.isHost ? ' (Host)' : ''}
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-2 font-mono">
+                          <span className="text-slate-400">{p.franchiseId ?? 'Spectator'}</span>
+                          <span className={p.isConnected ? 'text-emerald-400' : 'text-rose-400'}>
+                            {p.isConnected ? 'Online' : 'Offline'}
+                          </span>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               </div>
             )}
 
