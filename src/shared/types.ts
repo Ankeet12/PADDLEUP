@@ -223,10 +223,19 @@ export interface SavedAuctionSession {
       maxSquad: number;
       maxOverseas: number;
       rtmCardsRemaining: number;
+      retainedPlayerIds?: string[];
     }
   >;
   feed: BidFeedEvent[];
   trades?: TradeProposal[];
+  // Optional client-side history metadata (backward compatible with v1 JSON files)
+  myFranchiseId?: FranchiseId | null;
+  myOwnerName?: string;
+  sourceType?: 'auto' | 'manual' | 'imported';
+  totalPoolCount?: number;
+  totalSets?: number;
+  currentSetNumber?: number;
+  currentSetName?: string;
 }
 
 export interface PublicRoomSummary {

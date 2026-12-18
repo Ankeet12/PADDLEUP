@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { LiveAuctionView } from './components/LiveAuctionView';
 import { LobbyView } from './components/LobbyView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PreviousGamesModal } from './components/PreviousGamesModal';
 import { SetupView } from './components/SetupView';
 import { SisterModesModal } from './components/SisterModesModal';
 import { SquadDrawerModal } from './components/SquadDrawerModal';
@@ -26,6 +27,9 @@ export default function App() {
     createRoom,
     resumeSavedSession,
     deleteSavedSession,
+    clearSavedSessions,
+    importSavedSession,
+    exportSavedSessionJson,
     joinRoom,
     leaveRoom,
     selectFranchise,
@@ -52,6 +56,8 @@ export default function App() {
 
   const [inspectedFranchise, setInspectedFranchise] = useState<FranchiseId | null>(null);
   const [showDirector, setShowDirector] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [initialHistoryCode, setInitialHistoryCode] = useState<string | null>(null);
   const [blurSwears, setBlurSwears] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(CHAT_BLUR_STORAGE_KEY);
@@ -112,6 +118,11 @@ export default function App() {
   }, [pool, room]);
 
   const handleNavigateSection = (section: ActiveNavSection) => {
+    if (section === 'history') {
+      setInitialHistoryCode(null);
+      setShowHistory(true);
+      return;
+    }
     if (section === 'director') {
       setShowDirector(true);
       return;
@@ -148,6 +159,7 @@ export default function App() {
     <div className="min-h-screen bg-[#0B111E] text-[#F3F5F9]">
       <TopNav
         inRoom={Boolean(room)}
+        savedGamesCount={savedSessions.length}
         onNavigateSection={handleNavigateSection}
         onPrimaryAction={handlePrimaryAction}
       />
@@ -164,6 +176,14 @@ export default function App() {
           onJoinRoom={joinRoom}
           onClearError={clearError}
           onOpenDirector={() => setShowDirector(true)}
+          onOpenHistory={() => {
+            setInitialHistoryCode(null);
+            setShowHistory(true);
+          }}
+          onOpenHistorySession={(sourceRoomCode) => {
+            setInitialHistoryCode(sourceRoomCode);
+            setShowHistory(true);
+          }}
         />
       ) : room.phase === 'LOBBY' ? (
         <LobbyView
@@ -231,6 +251,33 @@ export default function App() {
           room={room}
           playerById={playerById}
           onClose={() => setShowDirector(false)}
+        />
+      )}
+
+      {showHistory && (
+        <PreviousGamesModal
+          sessions={savedSessions}
+          blurSwears={blurSwears}
+          defaultOwnerName={
+            room && clientId
+              ? room.participants.find((p) => p.clientId === clientId)?.name
+              : undefined
+          }
+          defaultFranchiseId={
+            room && clientId
+              ? room.participants.find((p) => p.clientId === clientId)?.franchiseId ?? 'MI'
+              : 'MI'
+          }
+          initialSessionCode={initialHistoryCode}
+          onClose={() => {
+            setShowHistory(false);
+            setInitialHistoryCode(null);
+          }}
+          onResumeSession={resumeSavedSession}
+          onImportSession={importSavedSession}
+          onExportSessionJson={exportSavedSessionJson}
+          onDeleteSession={deleteSavedSession}
+          onClearAll={clearSavedSessions}
         />
       )}
 

@@ -2,15 +2,21 @@ import { useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
 
-export type ActiveNavSection = 'setup' | 'rules' | 'director';
+export type ActiveNavSection = 'setup' | 'rules' | 'history' | 'director';
 
 interface TopNavProps {
   inRoom: boolean;
+  savedGamesCount?: number;
   onNavigateSection: (section: ActiveNavSection) => void;
   onPrimaryAction: () => void;
 }
 
-export function TopNav({ inRoom, onNavigateSection, onPrimaryAction }: TopNavProps) {
+export function TopNav({
+  inRoom,
+  savedGamesCount = 0,
+  onNavigateSection,
+  onPrimaryAction,
+}: TopNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const handleMobileNav = (section: ActiveNavSection) => {
@@ -49,6 +55,14 @@ export function TopNav({ inRoom, onNavigateSection, onPrimaryAction }: TopNavPro
             className="cursor-pointer whitespace-nowrap shrink-0 transition-colors hover:text-white hover:underline hover:underline-offset-4"
           >
             Auction Rules
+          </button>
+          <button
+            type="button"
+            data-testid="nav-previous-games-btn"
+            onClick={() => onNavigateSection('history')}
+            className="cursor-pointer whitespace-nowrap shrink-0 transition-colors hover:text-white hover:underline hover:underline-offset-4"
+          >
+            Previous Games{savedGamesCount > 0 ? ` (${savedGamesCount})` : ''}
           </button>
           <button
             type="button"
@@ -104,6 +118,14 @@ export function TopNav({ inRoom, onNavigateSection, onPrimaryAction }: TopNavPro
             className="cursor-pointer rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-slate-800"
           >
             Auction Rules
+          </button>
+          <button
+            type="button"
+            data-testid="mobile-nav-previous-games-btn"
+            onClick={() => handleMobileNav('history')}
+            className="cursor-pointer rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-slate-800"
+          >
+            Previous Games{savedGamesCount > 0 ? ` (${savedGamesCount})` : ''}
           </button>
           <button
             type="button"

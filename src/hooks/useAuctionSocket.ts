@@ -9,6 +9,14 @@ import type {
   SavedAuctionSession,
 } from '../shared/types';
 
+import {
+  buildAutoSaveSignature,
+  loadSavedSessionsFromStorage,
+  saveSessionsToStorage,
+  snapshotToSavedSession,
+  upsertSavedSessionList,
+} from '../utils/gameHistory';
+
 type ServerMessage =
   | { type: 'rooms:public_list'; rooms: PublicRoomSummary[] }
   | { type: 'room:joined'; clientId: string; snapshot: RoomSnapshot }
@@ -19,29 +27,14 @@ type ServerMessage =
 
 const STORAGE_KEY = 'ipl_auction_session_v1';
 const LAST_SESSION_KEY = 'ipl_auction_last_session_v1';
-const SAVED_SESSIONS_KEY = 'ipl_saved_sessions_v1';
 
 function loadSavedSessions(): SavedAuctionSession[] {
-  try {
-    const raw = localStorage.getItem(SAVED_SESSIONS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SavedAuctionSession[]) : [];
-  } catch {
-    return [];
-  }
+  return loadSavedSessionsFromStorage();
 }
 
 function persistSavedSession(session: SavedAuctionSession): SavedAuctionSession[] {
-  const existing = loadSavedSessions().filter(
-    (s) => s.sourceRoomCode !== session.sourceRoomCode
-  );
-  const next = [session, ...existing].slice(0, 8);
-  try {
-    localStorage.setItem(SAVED_SESSIONS_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota errors
-  }
+  const next = upsertSavedSessionList(loadSavedSessions(), session);
+  saveSessionsToStorage(next);
   return next;
 }
 
@@ -74,6 +67,39 @@ export function useAuctionSocket() {
     typeof window !== 'undefined' ? loadSavedSessions() : []
   );
   const [lastSavedSession, setLastSavedSession] = useState<SavedAuctionSession | null>(null);
+  const lastAutoSaveSigRef = useRef<string>('');
+  const pendingResumeSourceCodeRef = useRef<string | null>(null);
+  const activeResumeSourceRef = useRef<{ liveRoomCode: string; savedRoomCode: string } | null>(null);
+  const roomRef = useRef<RoomSnapshot | null>(null);
+  const clientIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    roomRef.current = room;
+    clientIdRef.current = clientId;
+  }, [room, clientId]);
+
+  const toCanonicalSavedSession = useCallback(
+    (snapshot: RoomSnapshot, cid: string | null, sourceType: 'auto' | 'manual') => {
+      const entry = snapshotToSavedSession(snapshot, cid, sourceType);
+      const mapped = activeResumeSourceRef.current;
+      if (mapped && mapped.liveRoomCode === snapshot.roomCode) {
+        return { ...entry, sourceRoomCode: mapped.savedRoomCode };
+      }
+      return entry;
+    },
+    []
+  );
+
+  // Automatically record active/completed games so users can browse previous games anytime
+  useEffect(() => {
+    if (!room || !clientId || room.phase === 'LOBBY') return;
+    const sig = buildAutoSaveSignature(room, clientId);
+    if (sig === lastAutoSaveSigRef.current) return;
+    lastAutoSaveSigRef.current = sig;
+    const entry = toCanonicalSavedSession(room, clientId, 'auto');
+    const updated = persistSavedSession(entry);
+    setSavedSessions(updated);
+  }, [room, clientId, toCanonicalSavedSession]);
 
   const send = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -133,6 +159,16 @@ export function useAuctionSocket() {
           if (msg.type === 'rooms:public_list') {
             setPublicRooms(msg.rooms);
           } else if (msg.type === 'room:joined') {
+            const pendingResume = pendingResumeSourceCodeRef.current;
+            pendingResumeSourceCodeRef.current = null;
+            if (pendingResume) {
+              activeResumeSourceRef.current = {
+                liveRoomCode: msg.snapshot.roomCode,
+                savedRoomCode: pendingResume,
+              };
+            } else {
+              activeResumeSourceRef.current = null;
+            }
             setClientId(msg.clientId);
             setRoom(msg.snapshot);
             setError(null);
@@ -149,11 +185,33 @@ export function useAuctionSocket() {
           } else if (msg.type === 'room:state') {
             setRoom(msg.snapshot);
           } else if (msg.type === 'room:exported') {
-            const updatedList = persistSavedSession(msg.session);
+            const currentRoom = roomRef.current;
+            const currentClientId = clientIdRef.current;
+            const me = currentClientId
+              ? currentRoom?.participants.find((p) => p.clientId === currentClientId)
+              : undefined;
+            const mappedResume = activeResumeSourceRef.current;
+            const enriched: SavedAuctionSession = {
+              ...msg.session,
+              sourceRoomCode:
+                mappedResume && currentRoom?.roomCode === mappedResume.liveRoomCode
+                  ? mappedResume.savedRoomCode
+                  : msg.session.sourceRoomCode,
+              sourceType: 'manual',
+              myFranchiseId: me?.franchiseId ?? msg.session.myFranchiseId ?? null,
+              myOwnerName: me?.name ?? msg.session.myOwnerName,
+              totalPoolCount: currentRoom?.totalPoolCount ?? msg.session.totalPoolCount,
+              totalSets: currentRoom?.totalSets ?? msg.session.totalSets,
+              currentSetNumber:
+                currentRoom?.currentPlayer?.setNumber ?? msg.session.currentSetNumber,
+              currentSetName: currentRoom?.currentPlayer?.setName ?? msg.session.currentSetName,
+            };
+            const updatedList = persistSavedSession(enriched);
             setSavedSessions(updatedList);
-            setLastSavedSession(msg.session);
-            triggerJsonDownload(msg.session);
+            setLastSavedSession(enriched);
+            triggerJsonDownload(enriched);
           } else if (msg.type === 'room:error') {
+            pendingResumeSourceCodeRef.current = null;
             setError(msg.message);
           } else if (msg.type === 'room:session_expired') {
             try {
@@ -200,6 +258,8 @@ export function useAuctionSocket() {
       rtmCardsPerTeam?: number;
       bidTimerSeconds?: number;
     }) => {
+      pendingResumeSourceCodeRef.current = null;
+      activeResumeSourceRef.current = null;
       return send({ type: 'room:create', ...params });
     },
     [send]
@@ -211,6 +271,7 @@ export function useAuctionSocket() {
       franchiseId: FranchiseId | null;
       session: SavedAuctionSession;
     }) => {
+      pendingResumeSourceCodeRef.current = params.session.sourceRoomCode;
       return send({ type: 'room:resume_session', ...params });
     },
     [send]
@@ -218,12 +279,26 @@ export function useAuctionSocket() {
 
   const deleteSavedSession = useCallback((sourceRoomCode: string) => {
     const next = loadSavedSessions().filter((s) => s.sourceRoomCode !== sourceRoomCode);
-    try {
-      localStorage.setItem(SAVED_SESSIONS_KEY, JSON.stringify(next));
-    } catch {
-      // Ignore
-    }
+    saveSessionsToStorage(next);
     setSavedSessions(next);
+  }, []);
+
+  const clearSavedSessions = useCallback(() => {
+    saveSessionsToStorage([]);
+    setSavedSessions([]);
+  }, []);
+
+  const importSavedSession = useCallback((session: SavedAuctionSession) => {
+    const next = persistSavedSession({
+      ...session,
+      sourceType: 'imported',
+      savedAt: session.savedAt || Date.now(),
+    });
+    setSavedSessions(next);
+  }, []);
+
+  const exportSavedSessionJson = useCallback((session: SavedAuctionSession) => {
+    triggerJsonDownload(session);
   }, []);
 
   const joinRoom = useCallback(
@@ -233,12 +308,20 @@ export function useAuctionSocket() {
       franchiseId: FranchiseId | null;
       asSpectator?: boolean;
     }) => {
+      pendingResumeSourceCodeRef.current = null;
+      activeResumeSourceRef.current = null;
       return send({ type: 'room:join', ...params });
     },
     [send]
   );
 
   const leaveRoom = useCallback(() => {
+    if (roomRef.current && clientIdRef.current && roomRef.current.phase !== 'LOBBY') {
+      const updated = persistSavedSession(
+        toCanonicalSavedSession(roomRef.current, clientIdRef.current, 'auto')
+      );
+      setSavedSessions(updated);
+    }
     try {
       sessionStorage.removeItem(STORAGE_KEY);
       localStorage.removeItem(LAST_SESSION_KEY);
@@ -250,7 +333,10 @@ export function useAuctionSocket() {
     setClientId(null);
     setError(null);
     setLastSavedSession(null);
-  }, [send]);
+    pendingResumeSourceCodeRef.current = null;
+    activeResumeSourceRef.current = null;
+    lastAutoSaveSigRef.current = '';
+  }, [send, toCanonicalSavedSession]);
 
   const selectFranchise = useCallback(
     (franchiseId: FranchiseId | null) => send({ type: 'room:select_franchise', franchiseId }),
@@ -345,6 +431,9 @@ export function useAuctionSocket() {
     createRoom,
     resumeSavedSession,
     deleteSavedSession,
+    clearSavedSessions,
+    importSavedSession,
+    exportSavedSessionJson,
     joinRoom,
     leaveRoom,
     selectFranchise,
