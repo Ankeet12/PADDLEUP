@@ -1039,7 +1039,7 @@ export class RoomManager {
     const room = this.requireRoom(roomCode);
     this.requireHost(room, clientId);
     if (room.phase === 'LOBBY' || room.phase === 'COMPLETED') {
-      throw new Error('Accelerated round can only be toggled during an active auction.');
+      throw new Error('Nominate Next can only be toggled during an active auction.');
     }
 
     room.isAcceleratedRound = enabled;
@@ -1053,8 +1053,8 @@ export class RoomManager {
     this.pushFeed(room, {
       type: 'accelerate',
       message: enabled
-        ? 'Accelerated Round activated! Owners can nominate specific upcoming or unsold players.'
-        : 'Accelerated Round paused — returning to standard set order.',
+        ? 'Nominate Next is ON! Owners can pick any upcoming or unsold player to bring up next.'
+        : 'Nominate Next turned off — returning to standard set order.',
     });
 
     const snapshot = this.toSnapshot(room, nowMs);
@@ -1071,7 +1071,7 @@ export class RoomManager {
     const room = this.requireRoom(roomCode);
     const participant = this.requireParticipant(room, clientId);
     if (!room.isAcceleratedRound && room.hostClientId !== clientId) {
-      throw new Error('Enable Accelerated Round first to nominate specific players.');
+      throw new Error('Turn on Nominate Next first to nominate specific players.');
     }
     if (participant.isSpectator && room.hostClientId !== clientId) {
       throw new Error('Only franchise owners or the host can nominate players.');
@@ -1102,7 +1102,7 @@ export class RoomManager {
       playerId: target.id,
       playerName: target.name,
       ownerName: participant.name,
-      message: `${participant.name} nominated ${target.name} (${target.role} · Set ${target.setNumber}) for Accelerated Round.`,
+      message: `${participant.name} nominated ${target.name} (${target.role} · Set ${target.setNumber}) to come up next.`,
     });
 
     const snapshot = this.toSnapshot(room, nowMs);
@@ -1543,6 +1543,7 @@ export class RoomManager {
         : '';
     this.pushFeed(room, {
       type: 'trade',
+      clientId: participant.clientId,
       franchiseId: fromFid,
       ownerName: participant.name,
       message: `TRADE OFFER: ${FRANCHISE_MAP[fromFid].shortName} → ${FRANCHISE_MAP[toFid].shortName} for ${reqNames}${cashSuffix}.`,
@@ -1593,7 +1594,9 @@ export class RoomManager {
       }
       this.pushFeed(room, {
         type: 'trade',
+        clientId: participant.clientId,
         franchiseId: trade.fromFranchiseId,
+        ownerName: participant.name,
         message: `${FRANCHISE_MAP[trade.fromFranchiseId].shortName} withdrew their trade offer to ${FRANCHISE_MAP[trade.toFranchiseId].shortName}.`,
       });
       const snapshot = this.toSnapshot(room, nowMs);
@@ -1612,7 +1615,8 @@ export class RoomManager {
       participant.name,
       participant.franchiseId,
       cleanComment,
-      nowMs
+      nowMs,
+      participant.clientId
     );
 
     const snapshot = this.toSnapshot(room, nowMs);
@@ -1645,6 +1649,16 @@ export class RoomManager {
       timestamp: nowMs,
     });
     trade.updatedAt = nowMs;
+
+    const fromShort = FRANCHISE_MAP[trade.fromFranchiseId].shortName;
+    const toShort = FRANCHISE_MAP[trade.toFranchiseId].shortName;
+    this.pushFeed(room, {
+      type: 'trade',
+      clientId: participant.clientId,
+      franchiseId: participant.franchiseId ?? undefined,
+      ownerName: participant.name,
+      message: `Trade comment (${fromShort} ↔ ${toShort}): ${clean}`,
+    });
 
     const snapshot = this.toSnapshot(room, nowMs);
     this.onBroadcast?.(room.roomCode, snapshot);
@@ -1763,7 +1777,8 @@ export class RoomManager {
     actorName: string,
     actorFid: FranchiseId,
     commentText: string,
-    nowMs: number
+    nowMs: number,
+    actorClientId?: string
   ): void {
     if (decision === 'DISAGREE') {
       trade.status = 'REJECTED';
@@ -1780,7 +1795,9 @@ export class RoomManager {
       }
       this.pushFeed(room, {
         type: 'trade',
+        clientId: actorClientId,
         franchiseId: trade.toFranchiseId,
+        ownerName: actorName,
         message: `TRADE DECLINED: ${FRANCHISE_MAP[trade.toFranchiseId].shortName} disagreed to ${FRANCHISE_MAP[trade.fromFranchiseId].shortName}'s offer.`,
       });
       return;
@@ -1857,7 +1874,9 @@ export class RoomManager {
     }
     this.pushFeed(room, {
       type: 'trade',
+      clientId: actorClientId,
       franchiseId: trade.toFranchiseId,
+      ownerName: actorName,
       message: `TRADE COMPLETED! ${FRANCHISE_MAP[trade.fromFranchiseId].shortName} acquired ${reqNames} from ${FRANCHISE_MAP[trade.toFranchiseId].shortName}${
         summaryParts.length > 0 ? ` — ${summaryParts.join(' ')}` : ''
       }.`,
@@ -2231,7 +2250,7 @@ export class RoomManager {
           type: 'accelerate',
           playerId: nextPlayer.id,
           playerName: nextPlayer.name,
-          message: `Accelerated Nomination on the block: ${nextPlayer.name} (${nextPlayer.setName})`,
+          message: `Nominated Player on the block: ${nextPlayer.name} (${nextPlayer.setName})`,
         });
         return;
       }
