@@ -276,7 +276,12 @@ async function startServer() {
     clearInterval(heartbeatInterval);
   });
 
-  // REST API routes
+  // REST API routes (prevent indexing via header instead of blocking fetch in robots.txt)
+  app.use('/api', (_req, res, next) => {
+    res.set('X-Robots-Tag', 'noindex, nofollow');
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, rooms: roomManager.getPublicRooms().length });
   });
@@ -336,15 +341,26 @@ async function startServer() {
   app.get('/robots.txt', (req, res) => {
     const origin = resolvePublicOrigin(req);
     const lines = [
+      'User-agent: Googlebot',
+      'Allow: /',
+      '',
+      'User-agent: Google-InspectionTool',
+      'Allow: /',
+      '',
       'User-agent: *',
       'Allow: /',
-      'Disallow: /api/',
       'Disallow: /ws',
     ];
     if (origin) {
-      lines.push(`Sitemap: ${origin}/sitemap.xml`);
+      lines.push('', `Sitemap: ${origin}/sitemap.xml`);
     }
-    res.type('text/plain').send(`${lines.join('\n')}\n`);
+    res
+      .status(200)
+      .set({
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600',
+      })
+      .send(`${lines.join('\n')}\n`);
   });
 
   app.get('/sitemap.xml', (req, res) => {
@@ -361,7 +377,13 @@ async function startServer() {
   </url>
 </urlset>
 `;
-    res.type('application/xml').send(xml);
+    res
+      .status(200)
+      .set({
+        'Content-Type': 'application/xml; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600',
+      })
+      .send(xml);
   });
 
   wss.on('connection', (ws) => {
@@ -571,7 +593,11 @@ async function startServer() {
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
         res
           .status(200)
-          .set({ 'Content-Type': 'text/html', 'Cache-Control': 'no-cache' })
+          .set({
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            'X-Robots-Tag': 'index, follow',
+          })
           .end(applyShareMetadata(transformed, req, roomManager));
       } catch (err) {
         next(err);
@@ -585,7 +611,11 @@ async function startServer() {
     app.get('*', (req, res) => {
       res
         .status(200)
-        .set({ 'Content-Type': 'text/html', 'Cache-Control': 'no-cache' })
+        .set({
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'X-Robots-Tag': 'index, follow',
+        })
         .end(applyShareMetadata(prodHtml, req, roomManager));
     });
   }
