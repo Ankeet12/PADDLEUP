@@ -117,7 +117,11 @@ export function SisterModesModal({
             ))}
           </div>
 
-          <PlayingXIBuilder franchiseId={directorFranchise} roster={squadPlayers} />
+          <PlayingXIBuilder
+            franchiseId={directorFranchise}
+            roster={squadPlayers}
+            storageKey={room && sourceMode === 'room' ? `room:${room.roomCode}` : 'baseline_2027'}
+          />
         </div>
       </div>
     </div>

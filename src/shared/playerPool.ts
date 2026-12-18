@@ -397,6 +397,173 @@ function hashSeed(input: string): number {
   return Math.abs(h);
 }
 
+const KNOWN_BATTING_POSITIONS: Record<string, string> = {
+  // Retained MI
+  'Rohit Sharma': 'Opener',
+  'Suryakumar Yadav': 'No. 3–4',
+  'Jasprit Bumrah': 'Lower Order',
+  'Hardik Pandya': 'Finisher (5–7)',
+  'Tilak Varma': 'Middle Order',
+  'Trent Boult': 'Lower Order',
+  'Ryan Rickelton': 'Opener',
+  'Naman Dhir': 'Middle Order',
+  'Deepak Chahar': 'Lower Order',
+  // Retained CSK
+  'Ruturaj Gaikwad': 'Opener',
+  'Ravindra Jadeja': 'No. 6–7',
+  'Matheesha Pathirana': 'Lower Order',
+  'Shivam Dube': 'Middle Order',
+  'Noor Ahmad': 'Lower Order',
+  'Devon Conway': 'Opener',
+  'Khaleel Ahmed': 'Lower Order',
+  'Anshul Kamboj': 'Lower Order',
+  // Retained RCB
+  'Virat Kohli': 'Opener',
+  'Rajat Patidar': 'Top 3',
+  'Josh Hazlewood': 'Lower Order',
+  'Phil Salt': 'Opener',
+  'Jitesh Sharma': 'Finisher (5–7)',
+  'Bhuvneshwar Kumar': 'Lower Order',
+  'Krunal Pandya': 'No. 6–7',
+  'Yash Dayal': 'Lower Order',
+  // Retained KKR
+  'Sunil Narine': 'Opener',
+  'Varun Chakaravarthy': 'Lower Order',
+  'Rinku Singh': 'Finisher (5–6)',
+  'Andre Russell': 'Finisher (6–7)',
+  'Harshit Rana': 'Lower Order',
+  'Ramandeep Singh': 'Finisher (6–8)',
+  'Angkrish Raghuvanshi': 'Top 3',
+  // Retained DC
+  'Axar Patel': 'No. 6–7',
+  'Kuldeep Yadav': 'Lower Order',
+  'KL Rahul': 'Opener',
+  'Tristan Stubbs': 'Finisher (5–6)',
+  'Mitchell Starc': 'Lower Order',
+  'Abishek Porel': 'Opener / No. 3',
+  'Ashutosh Sharma': 'Finisher (6–7)',
+  // Retained PBKS
+  'Shreyas Iyer': 'Top 3',
+  'Arshdeep Singh': 'Lower Order',
+  'Yuzvendra Chahal': 'Lower Order',
+  'Marcus Stoinis': 'No. 5–6',
+  'Shashank Singh': 'Finisher (5–7)',
+  'Prabhsimran Singh': 'Opener',
+  'Marco Jansen': 'No. 7–8',
+  // Retained RR
+  'Sanju Samson': 'Opener / No. 3',
+  'Yashasvi Jaiswal': 'Opener',
+  'Riyan Parag': 'No. 4–5',
+  'Dhruv Jurel': 'Finisher (5–6)',
+  'Shimron Hetmyer': 'Finisher (5–6)',
+  'Jofra Archer': 'Lower Order',
+  'Sandeep Sharma': 'Lower Order',
+  // Retained SRH
+  'Pat Cummins': 'Lower Order',
+  'Abhishek Sharma': 'Opener',
+  'Travis Head': 'Opener',
+  'Heinrich Klaasen': 'No. 4–5',
+  'Nitish Kumar Reddy': 'No. 4–5',
+  'Ishan Kishan': 'Opener / No. 3',
+  'Harshal Patel': 'Lower Order',
+  // Retained GT
+  'Shubman Gill': 'Opener',
+  'Rashid Khan': 'Lower Order',
+  'Sai Sudharsan': 'Opener / No. 3',
+  'Jos Buttler': 'Opener',
+  'Mohammed Siraj': 'Lower Order',
+  'Kagiso Rabada': 'Lower Order',
+  'Rahul Tewatia': 'Finisher (6–7)',
+  // Retained LSG
+  'Rishabh Pant': 'No. 3–4',
+  'Nicholas Pooran': 'No. 3–4',
+  'Mayank Yadav': 'Lower Order',
+  'Ravi Bishnoi': 'Lower Order',
+  'Avesh Khan': 'Lower Order',
+  'Mitchell Marsh': 'Opener / No. 3',
+  'Ayush Badoni': 'Middle Order',
+  // Named Mini Pool
+  'David Miller': 'Finisher (5–6)',
+  'Faf du Plessis': 'Opener',
+  'Jake Fraser-McGurk': 'Opener',
+  'Venkatesh Iyer': 'Opener / No. 3',
+  'Prithvi Shaw': 'Opener',
+  'Harry Brook': 'Middle Order',
+  'Liam Livingstone': 'No. 5–6',
+  'Glenn Maxwell': 'No. 4–5',
+  'Sam Curran': 'No. 6–7',
+  'Cameron Green': 'Top 3',
+  'Washington Sundar': 'No. 6–7',
+  'Shardul Thakur': 'No. 7–8',
+  'Rachin Ravindra': 'Opener',
+  'Mohammed Shami': 'Lower Order',
+  'T Natarajan': 'Lower Order',
+  'Anrich Nortje': 'Lower Order',
+  'Prasidh Krishna': 'Lower Order',
+  'Lockie Ferguson': 'Lower Order',
+  'Quinton de Kock': 'Opener',
+  'Jonny Bairstow': 'Opener',
+  'Wanindu Hasaranga': 'No. 7–8',
+  'Maheesh Theekshana': 'Lower Order',
+  'Rahmanullah Gurbaz': 'Opener',
+  'Rahul Chahar': 'Lower Order',
+  'Aiden Markram': 'Top 3',
+  'Devdutt Padikkal': 'Opener / No. 3',
+  'Rahul Tripathi': 'Top 3',
+  'Rovman Powell': 'Finisher (5–7)',
+  'Tim David': 'Finisher (5–7)',
+  'Nitish Rana': 'No. 3–4',
+  'Finn Allen': 'Opener',
+  // Notable Overseas & Indian Pool
+  'Will Jacks': 'Opener / No. 3',
+  'Matthew Short': 'Opener',
+  'Ben Duckett': 'Opener',
+  'Jamie Smith': 'No. 4–5',
+  'Jacob Bethell': 'No. 4–5',
+  'Glenn Phillips': 'Middle Order',
+  'Daryl Mitchell': 'Middle Order',
+  'Mitchell Santner': 'No. 7–8',
+  'Tim Seifert': 'Opener',
+  'Rassie van der Dussen': 'Top 3',
+  'Donovan Ferreira': 'Finisher (5–7)',
+  'Dewald Brevis': 'Middle Order',
+  'Josh Inglis': 'Opener / No. 3',
+  'Alex Carey': 'Middle Order',
+  'Ashton Turner': 'Finisher (5–7)',
+  'Romario Shepherd': 'Finisher (6–8)',
+  'Sherfane Rutherford': 'Finisher (5–7)',
+  'Jason Holder': 'No. 7–8',
+  'Kyle Mayers': 'Opener',
+  'Brandon King': 'Opener',
+  'Shai Hope': 'Top 3',
+  'Johnson Charles': 'Opener',
+  'Pathum Nissanka': 'Opener',
+  'Charith Asalanka': 'Middle Order',
+  'Kamindu Mendis': 'Middle Order',
+  'Kusal Mendis': 'Opener / No. 3',
+  'Ibrahim Zadran': 'Opener',
+  'Paul Stirling': 'Opener',
+  'Sikandar Raza': 'No. 5–6',
+  'Mayank Agarwal': 'Opener',
+  'Ajinkya Rahane': 'Opener / No. 3',
+  'Manish Pandey': 'No. 3–4',
+  'Priyansh Arya': 'Opener',
+  'Vaibhav Suryavanshi': 'Opener',
+  'Atharva Taide': 'Opener',
+  'Narayan Jagadeesan': 'Opener',
+  'Anuj Rawat': 'Opener / No. 3',
+  'Swastik Chikara': 'Opener',
+  'Sarfaraz Khan': 'Middle Order',
+  'Nehal Wadhera': 'Middle Order',
+  'Sameer Rizvi': 'Finisher (5–6)',
+  'Abdul Samad': 'Finisher (5–7)',
+  'Shahrukh Khan': 'Finisher (5–7)',
+  'Abhinav Manohar': 'Finisher (5–7)',
+  'Deepak Hooda': 'Middle Order',
+  'Vijay Shankar': 'Middle Order',
+  'Shahbaz Ahmed': 'No. 6–7',
+};
+
 function enrichPlayerTelemetry(p: AuctionPlayer): AuctionPlayer {
   const seed = hashSeed(p.name);
   const srMatch = p.statsSummary.match(/SR\s+(\d+(?:\.\d+)?)/i);
@@ -419,12 +586,12 @@ function enrichPlayerTelemetry(p: AuctionPlayer): AuctionPlayer {
     economy = Number((7.2 + ((seed % 18) * 0.1)).toFixed(2));
   }
 
-  let battingPosition = p.battingPosition;
+  let battingPosition = p.battingPosition ?? KNOWN_BATTING_POSITIONS[p.name];
   if (!battingPosition) {
     if (p.role === 'BAT') {
       battingPosition = seed % 3 === 0 ? 'Opener' : seed % 3 === 1 ? 'Top 3' : 'Middle Order';
     } else if (p.role === 'WK') {
-      battingPosition = seed % 2 === 0 ? 'Opener / Top 3' : 'No. 4–5';
+      battingPosition = seed % 2 === 0 ? 'Opener / No. 3' : 'No. 4–5';
     } else if (p.role === 'AR') {
       battingPosition = seed % 2 === 0 ? 'Finisher (5–7)' : 'No. 6–7';
     } else {
@@ -435,16 +602,37 @@ function enrichPlayerTelemetry(p: AuctionPlayer): AuctionPlayer {
   let roleTag = p.roleTag;
   if (!roleTag) {
     if (p.role === 'WK') {
-      roleTag = strikeRate >= 150 ? 'Explosive Keeper' : 'Anchor Keeper';
+      roleTag = /opener/i.test(battingPosition)
+        ? strikeRate >= 150
+          ? 'Explosive Opener WK'
+          : 'Top-Order Keeper'
+        : /finisher/i.test(battingPosition)
+        ? 'Finisher Keeper'
+        : strikeRate >= 150
+        ? 'Explosive Keeper'
+        : 'Anchor Keeper';
     } else if (p.role === 'BAT') {
       roleTag =
         battingPosition === 'Opener'
-          ? 'Powerplay Enforcer'
+          ? 'Powerplay Opener'
+          : /opener/i.test(battingPosition)
+          ? 'Top-Order Batter'
+          : /finisher/i.test(battingPosition)
+          ? 'Middle-Order Finisher'
+          : /top 3|no\. 3/i.test(battingPosition)
+          ? strikeRate >= 145
+            ? 'Dynamic Top-Order'
+            : 'Top-Order Anchor'
           : strikeRate >= 150
           ? 'Middle-Over Enforcer'
           : 'Run Accumulator';
     } else if (p.role === 'AR') {
-      roleTag = /fast|medium/i.test(p.bowlingStyle) ? 'Pace All-Rounder' : 'Spin All-Rounder';
+      roleTag =
+        battingPosition === 'Opener'
+          ? 'Opening All-Rounder'
+          : /fast|medium/i.test(p.bowlingStyle)
+          ? 'Pace All-Rounder'
+          : 'Spin All-Rounder';
     } else {
       const isSpin = /spin|legbreak|offbreak|orthodox/i.test(p.bowlingStyle);
       roleTag = isSpin

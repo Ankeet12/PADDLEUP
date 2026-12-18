@@ -507,7 +507,11 @@ export function LiveAuctionView({
               ))}
             </div>
           </div>
-          <PlayingXIBuilder franchiseId={xiFranchiseId} roster={activeXiRoster} />
+          <PlayingXIBuilder
+            franchiseId={xiFranchiseId}
+            roster={activeXiRoster}
+            storageKey={`room:${room.roomCode}`}
+          />
         </section>
 
         {topBuys.length > 0 && (

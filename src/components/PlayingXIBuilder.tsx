@@ -8,17 +8,81 @@ import { FranchiseCrest } from './FranchiseCrest';
 interface PlayingXIBuilderProps {
   franchiseId: FranchiseId;
   roster: AuctionPlayer[];
+  storageKey?: string;
 }
+
+interface SavedLineup {
+  xiIds: string[];
+  impactId: string | null;
+  isCustom: boolean;
+}
+
+type DraftMap = Partial<Record<FranchiseId, SavedLineup>>;
 
 type DragPayload =
   | { source: 'xi'; index: number; playerId: string }
   | { source: 'impact'; playerId: string }
   | { source: 'bench'; playerId: string };
 
-export function PlayingXIBuilder({ franchiseId, roster }: PlayingXIBuilderProps) {
-  const [xiIds, setXiIds] = useState<string[]>([]);
-  const [impactId, setImpactId] = useState<string | null>(null);
+const DRAFTS_STORAGE_PREFIX = 'paddleup_xi_drafts_v1:';
+
+function readStoredDrafts(fullKey: string): DraftMap {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(fullKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as DraftMap) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredDrafts(fullKey: string, drafts: DraftMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(fullKey, JSON.stringify(drafts));
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
+function reconcileLineup(saved: SavedLineup, rosterIds: Set<string>): SavedLineup {
+  const seen = new Set<string>();
+  const xiIds: string[] = [];
+  for (const id of saved.xiIds) {
+    if (rosterIds.has(id) && !seen.has(id) && xiIds.length < 11) {
+      seen.add(id);
+      xiIds.push(id);
+    }
+  }
+  const impactId =
+    saved.impactId && rosterIds.has(saved.impactId) && !seen.has(saved.impactId)
+      ? saved.impactId
+      : null;
+  return { xiIds, impactId, isCustom: saved.isCustom };
+}
+
+export function PlayingXIBuilder({
+  franchiseId,
+  roster,
+  storageKey = 'default',
+}: PlayingXIBuilderProps) {
+  const fullStorageKey = `${DRAFTS_STORAGE_PREFIX}${storageKey}`;
+  const [draftState, setDraftState] = useState<{ key: string; drafts: DraftMap }>(() => ({
+    key: fullStorageKey,
+    drafts: readStoredDrafts(fullStorageKey),
+  }));
   const [dragState, setDragState] = useState<DragPayload | null>(null);
+
+  // Reload drafts cleanly when storage context changes (e.g. Room Squads vs 2027 Retained)
+  useEffect(() => {
+    setDraftState((prev) =>
+      prev.key === fullStorageKey
+        ? prev
+        : { key: fullStorageKey, drafts: readStoredDrafts(fullStorageKey) }
+    );
+  }, [fullStorageKey]);
 
   const playerMap = useMemo(() => {
     const map = new Map<string, AuctionPlayer>();
@@ -26,12 +90,50 @@ export function PlayingXIBuilder({ franchiseId, roster }: PlayingXIBuilderProps)
     return map;
   }, [roster]);
 
-  // Initialize / refresh optimal Playing XI when franchise changes
-  useEffect(() => {
+  const rosterIds = useMemo(() => new Set(playerMap.keys()), [playerMap]);
+
+  const activeDrafts =
+    draftState.key === fullStorageKey ? draftState.drafts : readStoredDrafts(fullStorageKey);
+  const storedForTeam = activeDrafts[franchiseId];
+
+  const currentLineup = useMemo<SavedLineup>(() => {
+    if (storedForTeam && storedForTeam.isCustom) {
+      return reconcileLineup(storedForTeam, rosterIds);
+    }
     const suggested = suggestBestPlayingXI(roster, 4);
-    setXiIds(suggested.xiIds);
-    setImpactId(suggested.impactPlayerId);
-  }, [franchiseId, roster]);
+    return {
+      xiIds: suggested.xiIds,
+      impactId: suggested.impactPlayerId,
+      isCustom: false,
+    };
+  }, [storedForTeam, rosterIds, roster]);
+
+  const { xiIds, impactId, isCustom } = currentLineup;
+
+  const commitLineup = (updater: (prev: SavedLineup) => SavedLineup) => {
+    setDraftState((prev) => {
+      const baseDrafts = prev.key === fullStorageKey ? prev.drafts : readStoredDrafts(fullStorageKey);
+      const existing = baseDrafts[franchiseId];
+      const baseLineup: SavedLineup =
+        existing && existing.isCustom
+          ? reconcileLineup(existing, rosterIds)
+          : (() => {
+              const suggested = suggestBestPlayingXI(roster, 4);
+              return {
+                xiIds: suggested.xiIds,
+                impactId: suggested.impactPlayerId,
+                isCustom: false,
+              };
+            })();
+      const nextLineup = updater(baseLineup);
+      const nextDrafts: DraftMap = {
+        ...baseDrafts,
+        [franchiseId]: nextLineup,
+      };
+      writeStoredDrafts(fullStorageKey, nextDrafts);
+      return { key: fullStorageKey, drafts: nextDrafts };
+    });
+  };
 
   const xiPlayers = useMemo(
     () => xiIds.map((id) => playerMap.get(id)).filter((p): p is AuctionPlayer => Boolean(p)),
@@ -53,62 +155,80 @@ export function PlayingXIBuilder({ franchiseId, roster }: PlayingXIBuilderProps)
 
   const handleAutoPick = () => {
     const suggested = suggestBestPlayingXI(roster, 4);
-    setXiIds(suggested.xiIds);
-    setImpactId(suggested.impactPlayerId);
+    commitLineup(() => ({
+      xiIds: suggested.xiIds,
+      impactId: suggested.impactPlayerId,
+      isCustom: false,
+    }));
   };
 
   const assignToXi = (playerId: string, targetIndex?: number) => {
-    if (impactId === playerId) {
-      setImpactId(null);
-    }
-    setXiIds((prev) => {
-      const cleaned = prev.filter((id) => id !== playerId);
+    commitLineup((prev) => {
+      const nextImpact = prev.impactId === playerId ? null : prev.impactId;
+      const cleaned = prev.xiIds.filter((id) => id !== playerId);
       if (targetIndex !== undefined && targetIndex >= 0 && targetIndex <= cleaned.length) {
-        if (prev.length >= 11 && !prev.includes(playerId)) {
-          const copy = [...prev];
+        if (prev.xiIds.length >= 11 && !prev.xiIds.includes(playerId)) {
+          const copy = [...prev.xiIds];
           copy[Math.min(targetIndex, copy.length - 1)] = playerId;
-          return copy.slice(0, 11);
+          return { xiIds: copy.slice(0, 11), impactId: nextImpact, isCustom: true };
         }
         cleaned.splice(targetIndex, 0, playerId);
-        return cleaned.slice(0, 11);
+        return { xiIds: cleaned.slice(0, 11), impactId: nextImpact, isCustom: true };
       }
-      if (cleaned.length >= 11) return prev;
-      return [...cleaned, playerId];
+      if (cleaned.length >= 11) {
+        return { ...prev, impactId: nextImpact, isCustom: true };
+      }
+      return { xiIds: [...cleaned, playerId], impactId: nextImpact, isCustom: true };
     });
   };
 
   const assignToImpact = (playerId: string) => {
-    setXiIds((prev) => prev.filter((id) => id !== playerId));
-    setImpactId(playerId);
+    commitLineup((prev) => ({
+      xiIds: prev.xiIds.filter((id) => id !== playerId),
+      impactId: playerId,
+      isCustom: true,
+    }));
+  };
+
+  const clearImpact = () => {
+    commitLineup((prev) => ({
+      ...prev,
+      impactId: null,
+      isCustom: true,
+    }));
   };
 
   const removeFromXi = (playerId: string) => {
-    setXiIds((prev) => prev.filter((id) => id !== playerId));
+    commitLineup((prev) => ({
+      ...prev,
+      xiIds: prev.xiIds.filter((id) => id !== playerId),
+      isCustom: true,
+    }));
   };
 
   const moveXiSlot = (index: number, delta: -1 | 1) => {
     const nextIdx = index + delta;
-    setXiIds((prev) => {
-      if (nextIdx < 0 || nextIdx >= prev.length) return prev;
-      const copy = [...prev];
+    commitLineup((prev) => {
+      if (nextIdx < 0 || nextIdx >= prev.xiIds.length) return prev;
+      const copy = [...prev.xiIds];
       const temp = copy[index];
       copy[index] = copy[nextIdx];
       copy[nextIdx] = temp;
-      return copy;
+      return { ...prev, xiIds: copy, isCustom: true };
     });
   };
 
   const handleDropOnXiSlot = (targetIndex: number) => {
     if (!dragState) return;
     if (dragState.source === 'xi') {
-      setXiIds((prev) => {
-        if (dragState.index === targetIndex || targetIndex < 0 || targetIndex >= prev.length) {
+      commitLineup((prev) => {
+        if (dragState.index === targetIndex || targetIndex < 0 || targetIndex >= prev.xiIds.length) {
           return prev;
         }
-        const copy = [...prev];
+        const copy = [...prev.xiIds];
         const [moved] = copy.splice(dragState.index, 1);
         copy.splice(targetIndex, 0, moved);
-        return copy;
+        return { ...prev, xiIds: copy, isCustom: true };
       });
     } else {
       assignToXi(dragState.playerId, targetIndex);
@@ -127,7 +247,7 @@ export function PlayingXIBuilder({ franchiseId, roster }: PlayingXIBuilderProps)
     if (dragState.source === 'xi') {
       removeFromXi(dragState.playerId);
     } else if (dragState.source === 'impact') {
-      setImpactId(null);
+      clearImpact();
     }
     setDragState(null);
   };
@@ -153,6 +273,14 @@ export function PlayingXIBuilder({ franchiseId, roster }: PlayingXIBuilderProps)
             <p className="text-xs text-slate-400">
               Drag and drop players between Bench, Batting Order (#1–#11), and Impact Player to
               recalculate your rating out of 10.
+              {isCustom && (
+                <span
+                  data-testid="custom-xi-indicator"
+                  className="ml-2 inline-block whitespace-nowrap font-semibold text-amber-400"
+                >
+                  · Custom XI saved
+                </span>
+              )}
             </p>
           </div>
         </div>
@@ -270,7 +398,7 @@ export function PlayingXIBuilder({ franchiseId, roster }: PlayingXIBuilderProps)
               {impactPlayer && (
                 <button
                   type="button"
-                  onClick={() => setImpactId(null)}
+                  onClick={clearImpact}
                   className="cursor-pointer text-[11px] text-slate-400 hover:text-rose-300"
                 >
                   Clear
@@ -348,6 +476,7 @@ export function PlayingXIBuilder({ franchiseId, roster }: PlayingXIBuilderProps)
                         <span className="truncate font-semibold text-white">{player.name}</span>
                         <span className="shrink-0 font-mono text-[11px] text-slate-400">
                           {player.role} · {player.isOverseas ? 'OS' : 'IND'}
+                          {player.battingPosition ? ` · ${player.battingPosition}` : ''}
                         </span>
                       </div>
                     ) : (
@@ -417,7 +546,11 @@ export function PlayingXIBuilder({ franchiseId, roster }: PlayingXIBuilderProps)
                     <span className="truncate font-semibold text-white">{p.name}</span>
                   </div>
                   <div className="pl-4 text-[11px] text-slate-400">
-                    {p.role} · {p.isOverseas ? p.country : 'IND'} · SR {p.strikeRate?.toFixed(0) ?? '—'}
+                    {p.role} · {p.isOverseas ? p.country : 'IND'}
+                    {p.battingPosition ? ` · ${p.battingPosition}` : ''}
+                    {p.role === 'BOWL'
+                      ? ` · Econ ${p.economy?.toFixed(2) ?? '—'}`
+                      : ` · SR ${p.strikeRate?.toFixed(0) ?? '—'}`}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
