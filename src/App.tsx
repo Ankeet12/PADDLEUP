@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { InviteJoinView } from './components/InviteJoinView';
 import { LiveAuctionView } from './components/LiveAuctionView';
 import { LobbyView } from './components/LobbyView';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -59,6 +60,11 @@ export default function App() {
   const [showDirector, setShowDirector] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [initialHistoryCode, setInitialHistoryCode] = useState<string | null>(null);
+  const [inviteRoomCode, setInviteRoomCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = new URLSearchParams(window.location.search).get('room')?.trim().toUpperCase();
+    return raw && /^[A-Z0-9]{4,8}$/.test(raw) ? raw : null;
+  });
   const [blurSwears, setBlurSwears] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(CHAT_BLUR_STORAGE_KEY);
@@ -68,6 +74,18 @@ export default function App() {
     }
   });
   const autostartTriggeredRef = useRef(false);
+
+  const dismissInviteScreen = () => {
+    setInviteRoomCode(null);
+    clearError();
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('room')) {
+        url.searchParams.delete('room');
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+    }
+  };
 
   const toggleBlurSwears = () => {
     setBlurSwears((prev) => {
@@ -131,6 +149,8 @@ export default function App() {
     if (section === 'rules') {
       if (room) {
         leaveRoom();
+      } else if (inviteRoomCode) {
+        dismissInviteScreen();
       }
       setTimeout(() => {
         document.getElementById('rules-section')?.scrollIntoView({ behavior: 'smooth' });
@@ -140,6 +160,8 @@ export default function App() {
     if (section === 'setup') {
       if (room) {
         leaveRoom();
+      } else if (inviteRoomCode) {
+        dismissInviteScreen();
       } else {
         window.scrollTo({ top: 0, behavior: 'smooth' });
       }
@@ -149,6 +171,8 @@ export default function App() {
   const handlePrimaryAction = () => {
     if (room) {
       leaveRoom();
+    } else if (inviteRoomCode) {
+      dismissInviteScreen();
     } else {
       const input = document.getElementById('setup-display-name');
       input?.focus();
@@ -166,26 +190,37 @@ export default function App() {
       />
 
       {!room || !clientId ? (
-        <SetupView
-          connected={connected}
-          publicRooms={publicRooms}
-          savedSessions={savedSessions}
-          serverError={error}
-          onCreateRoom={createRoom}
-          onResumeSession={resumeSavedSession}
-          onDeleteSavedSession={deleteSavedSession}
-          onJoinRoom={joinRoom}
-          onClearError={clearError}
-          onOpenDirector={() => setShowDirector(true)}
-          onOpenHistory={() => {
-            setInitialHistoryCode(null);
-            setShowHistory(true);
-          }}
-          onOpenHistorySession={(sourceRoomCode) => {
-            setInitialHistoryCode(sourceRoomCode);
-            setShowHistory(true);
-          }}
-        />
+        inviteRoomCode ? (
+          <InviteJoinView
+            roomCode={inviteRoomCode}
+            connected={connected}
+            serverError={error}
+            onJoinRoom={joinRoom}
+            onBackHome={dismissInviteScreen}
+            onClearError={clearError}
+          />
+        ) : (
+          <SetupView
+            connected={connected}
+            publicRooms={publicRooms}
+            savedSessions={savedSessions}
+            serverError={error}
+            onCreateRoom={createRoom}
+            onResumeSession={resumeSavedSession}
+            onDeleteSavedSession={deleteSavedSession}
+            onJoinRoom={joinRoom}
+            onClearError={clearError}
+            onOpenDirector={() => setShowDirector(true)}
+            onOpenHistory={() => {
+              setInitialHistoryCode(null);
+              setShowHistory(true);
+            }}
+            onOpenHistorySession={(sourceRoomCode) => {
+              setInitialHistoryCode(sourceRoomCode);
+              setShowHistory(true);
+            }}
+          />
+        )
       ) : room.phase === 'LOBBY' ? (
         <LobbyView
           room={room}

@@ -301,6 +301,20 @@ async function startServer() {
     res.json({ rooms: roomManager.getPublicRooms() });
   });
 
+  app.get('/api/rooms/:code', (req, res) => {
+    const rawCode = String(req.params.code ?? '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,8}$/.test(rawCode)) {
+      res.status(400).json({ error: 'Invalid room code.' });
+      return;
+    }
+    const preview = roomManager.getRoomInvitePreview(rawCode);
+    if (!preview) {
+      res.status(404).json({ error: 'Room not found or has ended.' });
+      return;
+    }
+    res.json({ room: preview });
+  });
+
   app.get('/api/pool/:mode', (req, res) => {
     const raw = req.params.mode;
     const mode =

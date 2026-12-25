@@ -415,6 +415,41 @@ test('confirmPlayingXI syncs locked lineups and ratings server-side, auto-confir
   assert.equal(Object.keys(exported.confirmedLineups ?? {}).length, 10);
 });
 
+test('getRoomInvitePreview returns live taken/open franchises for private invite links and null when missing', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { snapshot: created } = manager.createRoom({
+    hostName: 'Host',
+    roomName: 'Private Friends Table',
+    mode: 'mini_2027',
+    visibility: 'private',
+    franchiseId: 'MI',
+  });
+  manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Arjun',
+    franchiseId: 'RCB',
+    asSpectator: false,
+  });
+
+  const preview = manager.getRoomInvitePreview(created.roomCode.toLowerCase());
+  assert.ok(preview);
+  assert.equal(preview.roomName, 'Private Friends Table');
+  assert.equal(preview.hostName, 'Host');
+  assert.equal(preview.franchises.length, 10);
+
+  const mi = preview.franchises.find((f) => f.franchiseId === 'MI')!;
+  const rcb = preview.franchises.find((f) => f.franchiseId === 'RCB')!;
+  const csk = preview.franchises.find((f) => f.franchiseId === 'CSK')!;
+  assert.equal(mi.isTaken, true);
+  assert.equal(mi.ownerName, 'Host');
+  assert.equal(rcb.isTaken, true);
+  assert.equal(rcb.ownerName, 'Arjun');
+  assert.equal(csk.isTaken, false);
+  assert.equal(csk.ownerName, null);
+
+  assert.equal(manager.getRoomInvitePreview('ZZZZZZ'), null);
+});
+
 test('Host can export a paused/saved session and resume it with full state intact', () => {
   const manager = new RoomManager({ seedPublicRooms: false });
   const { clientId: hostId, snapshot: created } = manager.createRoom({

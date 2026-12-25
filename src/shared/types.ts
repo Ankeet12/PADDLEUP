@@ -277,3 +277,23 @@ export interface PublicRoomSummary {
   totalSets: number;
   createdAt: number;
 }
+
+export interface RoomInvitePreview {
+  roomCode: string;
+  roomName: string;
+  hostName: string;
+  mode: AuctionMode;
+  phase: RoomPhase;
+  totalPurseCr: number;
+  maxSquad: number;
+  maxOverseas: number;
+  rtmCardsPerTeam: number;
+  bidTimerSeconds: number;
+  franchises: Array<{
+    franchiseId: FranchiseId;
+    isTaken: boolean;
+    ownerName: string | null;
+    isCpu: boolean;
+    isConnected: boolean;
+  }>;
+}

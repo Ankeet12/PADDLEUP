@@ -20,6 +20,7 @@ import type {
   FranchiseState,
   HammerResult,
   PublicRoomSummary,
+  RoomInvitePreview,
   RoomParticipant,
   RoomPhase,
   RoomSnapshot,
@@ -2493,6 +2494,35 @@ export class RoomManager {
       });
     }
     return list.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public getRoomInvitePreview(roomCode: string): RoomInvitePreview | null {
+    const room = this.rooms.get(roomCode.trim().toUpperCase());
+    if (!room) return null;
+    const host = room.participants.get(room.hostClientId);
+    return {
+      roomCode: room.roomCode,
+      roomName: room.roomName,
+      hostName: host?.name ?? 'Open Lobby',
+      mode: room.mode,
+      phase: room.phase,
+      totalPurseCr: room.totalPurseCr,
+      maxSquad: room.maxSquad,
+      maxOverseas: room.maxOverseas,
+      rtmCardsPerTeam: room.rtmCardsPerTeam,
+      bidTimerSeconds: room.bidTimerSeconds,
+      franchises: FRANCHISE_IDS.map((fid) => {
+        const f = room.franchises[fid];
+        const owner = f.ownerClientId ? room.participants.get(f.ownerClientId) : undefined;
+        return {
+          franchiseId: fid,
+          isTaken: f.ownerClientId !== null,
+          ownerName: owner?.name ?? (f.ownerClientId ? f.ownerName : null),
+          isCpu: f.isCpu,
+          isConnected: Boolean(owner?.isConnected),
+        };
+      }),
+    };
   }
 
   public getSnapshot(roomCode: string): RoomSnapshot | null {
