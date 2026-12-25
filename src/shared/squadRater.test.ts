@@ -15,26 +15,45 @@ test('Every player in Mega pool includes enriched career telemetry (roleTag, sta
 test('suggestBestPlayingXI selects up to 11 starters respecting <= 4 overseas limit plus Impact Sub', () => {
   const retained = buildRetainedPlayersMap();
   const miRoster = retained.MI;
-  // Supplement with Mega stars to ensure >= 14 players including > 4 overseas
+  // Supplement with Mega stars to ensure >= 15 players including both overseas (> 4) and domestic bench depth
   const mega = buildMegaAuctionPool();
   const extraOverseas = mega.filter((p) => p.isOverseas).slice(0, 6);
-  const fullRoster = [...miRoster, ...extraOverseas];
+  const extraDomestic = mega.filter((p) => !p.isOverseas).slice(0, 3);
+  const fullRoster = [...miRoster, ...extraOverseas, ...extraDomestic];
 
-  const { xiIds, impactPlayerId } = suggestBestPlayingXI(fullRoster, 4);
+  const { xiIds, impactPlayerId, impactBatSecondId, impactBowlSecondId } = suggestBestPlayingXI(
+    fullRoster,
+    4
+  );
   assert.equal(xiIds.length, 11);
   assert.ok(impactPlayerId !== null);
+  assert.ok(impactBatSecondId !== null);
+  assert.ok(impactBowlSecondId !== null);
   assert.equal(xiIds.includes(impactPlayerId), false);
+  assert.notEqual(impactBatSecondId, impactBowlSecondId);
 
   const byId = new Map(fullRoster.map((p) => [p.id, p]));
   const xiPlayers = xiIds.map((id) => byId.get(id)!);
   const overseasCount = xiPlayers.filter((p) => p.isOverseas).length;
   assert.ok(overseasCount <= 4, `Expected <= 4 overseas in XI, got ${overseasCount}`);
 
-  const impact = impactPlayerId ? byId.get(impactPlayerId) ?? null : null;
-  const rating = ratePlayingXI(xiPlayers, impact);
+  const impactBat = byId.get(impactBatSecondId!) ?? null;
+  const impactBowl = byId.get(impactBowlSecondId!) ?? null;
+  if (overseasCount >= 4) {
+    assert.equal(impactBat?.isOverseas, false);
+    assert.equal(impactBowl?.isOverseas, false);
+  }
+  const rating = ratePlayingXI(xiPlayers, impactBat, impactBowl);
   assert.ok(rating.overallScore >= 6.5 && rating.overallScore <= 10);
   assert.equal(rating.overseasInXi, overseasCount);
   assert.ok(rating.projectedTotal >= 170);
+
+  // When XI already has 4 OS and only OS players remain on the bench, auto-picker must not assign illegal OS subs
+  const osOnlyBenchRoster = [...miRoster, ...extraOverseas];
+  const strictResult = suggestBestPlayingXI(osOnlyBenchRoster, 4);
+  assert.equal(strictResult.xiIds.length, 11);
+  assert.equal(strictResult.impactBatSecondId, null);
+  assert.equal(strictResult.impactBowlSecondId, null);
 });
 
 test('ratePlayingXI penalizes missing wicketkeeper, excess overseas, or incomplete XI', () => {
@@ -146,3 +165,54 @@ test('ratePlayingXI penalizes placing a non-opener finisher in opening slot', ()
     'Expected misordered XI to score <= optimal XI'
   );
 });
+
+test('suggestBestPlayingXI picks distinct Batting-2nd and Bowling-2nd Impact Subs respecting overseas cap', () => {
+  const retained = buildRetainedPlayersMap();
+  const mini = buildMiniAuctionPool();
+  const domesticBatters = mini.filter((p) => !p.isOverseas && (p.role === 'BAT' || p.role === 'WK')).slice(0, 3);
+  const domesticBowlers = mini.filter((p) => !p.isOverseas && p.role === 'BOWL').slice(0, 3);
+  const overseasStars = mini.filter((p) => p.isOverseas).slice(0, 4);
+  const roster = [...retained.MI, ...domesticBatters, ...domesticBowlers, ...overseasStars];
+
+  const { xiIds, impactBatSecondId, impactBowlSecondId } = suggestBestPlayingXI(roster, 4);
+  assert.equal(xiIds.length, 11);
+  assert.ok(impactBatSecondId !== null, 'Expected Batting-2nd Impact Sub');
+  assert.ok(impactBowlSecondId !== null, 'Expected Bowling-2nd Impact Sub');
+  assert.notEqual(impactBatSecondId, impactBowlSecondId, 'Both Impact Sub slots must be distinct players');
+  assert.equal(xiIds.includes(impactBatSecondId!), false);
+  assert.equal(xiIds.includes(impactBowlSecondId!), false);
+
+  const byId = new Map(roster.map((p) => [p.id, p]));
+  const xiPlayers = xiIds.map((id) => byId.get(id)!);
+  const batSub = byId.get(impactBatSecondId!)!;
+  const bowlSub = byId.get(impactBowlSecondId!)!;
+
+  assert.ok(
+    batSub.role === 'BAT' || batSub.role === 'WK' || batSub.role === 'AR',
+    `Expected batting-capable Batting-2nd sub, got ${batSub.name} (${batSub.role})`
+  );
+  assert.ok(
+    bowlSub.role === 'BOWL' || bowlSub.role === 'AR',
+    `Expected bowling-capable Bowling-2nd sub, got ${bowlSub.name} (${bowlSub.role})`
+  );
+
+  const overseasInXi = xiPlayers.filter((p) => p.isOverseas).length;
+  if (overseasInXi >= 4) {
+    assert.equal(batSub.isOverseas, false, 'Batting-2nd Impact Sub must be domestic when 4 OS in XI');
+    assert.equal(bowlSub.isOverseas, false, 'Bowling-2nd Impact Sub must be domestic when 4 OS in XI');
+  }
+
+  const dualRating = ratePlayingXI(xiPlayers, batSub, bowlSub);
+  assert.ok(dualRating.overallScore >= 6.5 && dualRating.overallScore <= 10);
+  assert.ok(dualRating.strengths.some((s) => /chasing impact edge/i.test(s)));
+  assert.ok(dualRating.strengths.some((s) => /defending impact edge/i.test(s)));
+
+  const missingSubsRating = ratePlayingXI(xiPlayers, null, null);
+  assert.ok(missingSubsRating.weaknesses.some((w) => /batting 2nd/i.test(w)));
+  assert.ok(missingSubsRating.weaknesses.some((w) => /bowling 2nd/i.test(w)));
+  assert.ok(
+    missingSubsRating.overallScore <= dualRating.overallScore,
+    'Expected empty Impact slots to score <= filled dual Impact slots'
+  );
+});
+

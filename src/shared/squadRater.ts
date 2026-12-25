@@ -195,12 +195,51 @@ function orderPlayingXI(selected: AuctionPlayer[]): AuctionPlayer[] {
   return [...openers, ...upperAndMiddle, ...lowerOrder];
 }
 
+export interface SuggestedPlayingXI {
+  xiIds: string[];
+  impactPlayerId: string | null;
+  impactBatSecondId: string | null;
+  impactBowlSecondId: string | null;
+}
+
+function scoreBattingImpact(p: AuctionPlayer): number {
+  const cat = getBattingSlotCategory(p);
+  const roleBonus =
+    p.role === 'BAT' ? 14 : p.role === 'WK' ? 12 : p.role === 'AR' ? 6 : -12;
+  const phaseBonus =
+    cat === 'FINISHER' || cat === 'LOWER_MIDDLE' ? 8 : cat === 'MIDDLE_ORDER' ? 5 : 2;
+  const srBonus = (p.strikeRate ?? 128) >= 145 ? 6 : (p.strikeRate ?? 128) >= 135 ? 3 : 0;
+  return scoreBattingQuality(p) + roleBonus + phaseBonus + srBonus;
+}
+
+function scoreBowlingImpact(
+  p: AuctionPlayer,
+  xiHasPace: boolean,
+  xiHasSpin: boolean,
+  xiHasLeftArm: boolean
+): number {
+  const roleBonus = p.role === 'BOWL' ? 16 : p.role === 'AR' ? 6 : -20;
+  const paceBonus = !xiHasPace && isPaceBowler(p) ? 10 : 0;
+  const spinBonus = !xiHasSpin && isSpinBowler(p) ? 10 : 0;
+  const leftArmBonus =
+    !xiHasLeftArm && (p.role === 'BOWL' || p.role === 'AR') && /left-arm/i.test(p.bowlingStyle)
+      ? 5
+      : 0;
+  const econBonus = (p.economy ?? 8.6) <= 7.8 ? 5 : (p.economy ?? 8.6) <= 8.3 ? 2 : 0;
+  return scoreBowlingQuality(p) + roleBonus + paceBonus + spinBonus + leftArmBonus + econBonus;
+}
+
 export function suggestBestPlayingXI(
   roster: AuctionPlayer[],
   maxOverseasInXi = 4
-): { xiIds: string[]; impactPlayerId: string | null } {
+): SuggestedPlayingXI {
   if (roster.length === 0) {
-    return { xiIds: [], impactPlayerId: null };
+    return {
+      xiIds: [],
+      impactPlayerId: null,
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    };
   }
 
   const ranked = [...roster].sort((a, b) => scorePlayerPedigree(b) - scorePlayerPedigree(a));
@@ -358,30 +397,81 @@ export function suggestBestPlayingXI(
 
   const orderedXi = orderPlayingXI(selected);
 
-  // Pick Impact Sub from remaining players (respecting overseas rule: if 4 OS in XI, Impact MUST be domestic)
+  // Pick two distinct Impact Subs from remaining bench players (IPL rule: if 4 OS in XI, subs must be domestic)
   const remaining = ranked.filter((p) => !usedIds.has(p.id));
   const eligibleRemaining = remaining.filter((p) => !p.isOverseas || overseasUsed < maxOverseasInXi);
-  const xiBowlingCount = orderedXi.filter((s) => s.role === 'BOWL' || s.role === 'AR').length;
+  const xiHasPace = orderedXi.some(isPaceBowler);
+  const xiHasSpin = orderedXi.some(isSpinBowler);
+  const xiHasLeftArm = orderedXi.some(
+    (p) => (p.role === 'BOWL' || p.role === 'AR') && /left-arm/i.test(p.bowlingStyle)
+  );
 
-  let impact: AuctionPlayer | null = null;
-  if (xiBowlingCount < 5) {
-    impact = eligibleRemaining.find((p) => p.role === 'BOWL' || p.role === 'AR') ?? null;
+  // First match specialists so a lone domestic bowler isn't consumed by Batting-2nd slot
+  const batSpecialists = [...eligibleRemaining]
+    .filter(
+      (p) =>
+        p.role === 'BAT' ||
+        p.role === 'WK' ||
+        (p.role === 'AR' && scoreBattingQuality(p) >= scoreBowlingQuality(p))
+    )
+    .sort((a, b) => scoreBattingImpact(b) - scoreBattingImpact(a));
+  const bowlSpecialists = [...eligibleRemaining]
+    .filter((p) => p.role === 'BOWL' || p.role === 'AR')
+    .sort(
+      (a, b) =>
+        scoreBowlingImpact(b, xiHasPace, xiHasSpin, xiHasLeftArm) -
+        scoreBowlingImpact(a, xiHasPace, xiHasSpin, xiHasLeftArm)
+    );
+
+  let impactBatSecond: AuctionPlayer | null = batSpecialists[0] ?? null;
+  let impactBowlSecond: AuctionPlayer | null =
+    bowlSpecialists.find((p) => p.id !== impactBatSecond?.id) ?? null;
+
+  // Fill any still-empty slot with best remaining eligible distinct player
+  if (!impactBatSecond) {
+    impactBatSecond =
+      [...eligibleRemaining]
+        .filter((p) => p.id !== impactBowlSecond?.id)
+        .sort((a, b) => scoreBattingImpact(b) - scoreBattingImpact(a))[0] ?? null;
   }
-  if (!impact) {
-    impact = eligibleRemaining[0] ?? remaining[0] ?? null;
+  if (!impactBowlSecond) {
+    impactBowlSecond =
+      [...eligibleRemaining]
+        .filter((p) => p.id !== impactBatSecond?.id)
+        .sort(
+          (a, b) =>
+            scoreBowlingImpact(b, xiHasPace, xiHasSpin, xiHasLeftArm) -
+            scoreBowlingImpact(a, xiHasPace, xiHasSpin, xiHasLeftArm)
+        )[0] ?? null;
   }
 
   return {
     xiIds: orderedXi.map((p) => p.id),
-    impactPlayerId: impact ? impact.id : null,
+    impactPlayerId: impactBatSecond?.id ?? impactBowlSecond?.id ?? null,
+    impactBatSecondId: impactBatSecond?.id ?? null,
+    impactBowlSecondId: impactBowlSecond?.id ?? null,
   };
 }
 
 export function ratePlayingXI(
   xiPlayers: AuctionPlayer[],
-  impactPlayer: AuctionPlayer | null
+  impactBatSecondPlayer: AuctionPlayer | null,
+  impactBowlSecondPlayer?: AuctionPlayer | null
 ): SquadRatingReport {
-  const effectiveSquad = impactPlayer ? [...xiPlayers, impactPlayer] : [...xiPlayers];
+  const isDualImpactMode = impactBowlSecondPlayer !== undefined;
+  const impactBat = impactBatSecondPlayer;
+  const impactBowl =
+    isDualImpactMode &&
+    impactBowlSecondPlayer &&
+    impactBowlSecondPlayer.id !== impactBat?.id
+      ? impactBowlSecondPlayer
+      : null;
+
+  const impactSubs: AuctionPlayer[] = [];
+  if (impactBat) impactSubs.push(impactBat);
+  if (impactBowl) impactSubs.push(impactBowl);
+
+  const effectiveSquad = [...xiPlayers, ...impactSubs];
   const strengths: string[] = [];
   const weaknesses: string[] = [];
 
@@ -419,21 +509,30 @@ export function ratePlayingXI(
 
   const avgSr =
     effectiveSquad.reduce((sum, p) => sum + (p.strikeRate ?? 132), 0) / effectiveSquad.length;
+  const batImpactIsHitter =
+    Boolean(impactBat) &&
+    (impactBat!.role === 'BAT' || impactBat!.role === 'AR' || impactBat!.role === 'WK');
+  const bowlImpactIsHitter =
+    Boolean(impactBowl) && impactBowl!.role === 'AR';
   const battingUnitCount =
     battersAndWks.length +
     allRounders.length +
-    (impactPlayer && (impactPlayer.role === 'BAT' || impactPlayer.role === 'AR' || impactPlayer.role === 'WK') ? 1 : 0);
+    (batImpactIsHitter ? 1 : 0) +
+    (bowlImpactIsHitter ? 0.5 : 0);
 
   let battingDepth =
     3.2 +
     Math.min(4.0, battingUnitCount * 0.62) +
     (hasLhb && hasRhb ? 0.9 : 0.2) +
-    Math.min(1.9, Math.max(0, (avgSr - 125) / 14));
+    Math.min(1.9, Math.max(0, (avgSr - 125) / 14)) +
+    (isDualImpactMode && batImpactIsHitter && (impactBat!.strikeRate ?? 130) >= 140 ? 0.25 : 0);
   if (xiPlayers.length < 11) {
     battingDepth *= xiPlayers.length / 11;
   }
 
   const bowlingUnit = effectiveSquad.filter((p) => p.role === 'BOWL' || p.role === 'AR');
+  const bowlImpactIsBowler =
+    Boolean(impactBowl) && (impactBowl!.role === 'BOWL' || impactBowl!.role === 'AR');
   const hasPace = bowlingUnit.some((p) => /fast|medium/i.test(p.bowlingStyle));
   const hasSpin = bowlingUnit.some((p) => /spin|offbreak|legbreak|orthodox/i.test(p.bowlingStyle));
   const hasLeftArm = bowlingUnit.some((p) => /left-arm/i.test(p.bowlingStyle));
@@ -448,7 +547,8 @@ export function ratePlayingXI(
     (hasPace ? 1.0 : 0) +
     (hasSpin ? 1.1 : 0) +
     (hasLeftArm ? 0.7 : 0) +
-    Math.min(1.2, Math.max(0, (9.0 - avgEcon) * 0.65));
+    Math.min(1.2, Math.max(0, (9.0 - avgEcon) * 0.65)) +
+    (isDualImpactMode && bowlImpactIsBowler && (impactBowl!.economy ?? 8.6) <= 7.8 ? 0.25 : 0);
   if (xiPlayers.length < 11) {
     bowlingVariety *= xiPlayers.length / 11;
   }
@@ -473,7 +573,16 @@ export function ratePlayingXI(
   if (xiPlayers.length >= 6 && misplacedOpeners.length > 0) {
     balance -= Math.min(0.8, misplacedOpeners.length * 0.4);
   }
-  if (impactPlayer) balance = Math.min(10, balance + 0.4);
+  const hasIllegalOverseasSub = overseasInXi >= 4 && impactSubs.some((p) => p.isOverseas);
+  if (hasIllegalOverseasSub) {
+    balance -= 0.8;
+  }
+  if (isDualImpactMode) {
+    if (impactBat) balance = Math.min(10, balance + 0.25);
+    if (impactBowl) balance = Math.min(10, balance + 0.25);
+  } else if (impactBat) {
+    balance = Math.min(10, balance + 0.4);
+  }
 
   const subScores = {
     battingDepth: clamp10(battingDepth),
@@ -498,12 +607,20 @@ export function ratePlayingXI(
     );
   }
   if (battingUnitCount >= 7) {
-    strengths.push(`Deep batting order (${battingUnitCount} capable hitters including Impact Sub)`);
+    strengths.push(
+      `Deep batting order (${Math.floor(battingUnitCount)} capable hitters including Impact Sub)`
+    );
   }
   if (hasPace && hasSpin && bowlingUnit.length >= 5) {
     strengths.push(
       `Balanced ${bowlingUnit.length}-option attack pairing pace & spin${hasLeftArm ? ' with left-arm angle' : ''}`
     );
+  }
+  if (isDualImpactMode && batImpactIsHitter && impactBat) {
+    strengths.push(`Chasing Impact edge: ${impactBat.name} reinforces batting 2nd`);
+  }
+  if (isDualImpactMode && bowlImpactIsBowler && impactBowl) {
+    strengths.push(`Defending Impact edge: ${impactBowl.name} strengthens bowling 2nd`);
   }
   if (highPedigreeStars >= 4) {
     strengths.push(`Proven IPL core with ${highPedigreeStars} marquee capped stars`);
@@ -527,13 +644,27 @@ export function ratePlayingXI(
   if (overseasInXi > 4) {
     weaknesses.push(`Too many overseas players in Starting XI (${overseasInXi}/4 IPL limit)`);
   }
+  if (hasIllegalOverseasSub) {
+    weaknesses.push('Overseas Impact Sub cannot play with 4 overseas in Starting XI');
+  }
   if (bowlingUnit.length < 5) {
     weaknesses.push(`Only ${bowlingUnit.length} bowling option(s) — vulnerable if a bowler has an off day`);
   }
   if (!hasSpin) {
     weaknesses.push('Missing a frontline spinner for middle overs');
   }
-  if (!impactPlayer) {
+  if (isDualImpactMode) {
+    if (!impactBat) {
+      weaknesses.push('Impact Sub (If Batting 2nd) slot is empty');
+    } else if (impactBat.role === 'BOWL') {
+      weaknesses.push('Batting-2nd Impact Sub is a specialist bowler — consider a hitter or AR');
+    }
+    if (!impactBowl) {
+      weaknesses.push('Impact Sub (If Bowling 2nd) slot is empty');
+    } else if (impactBowl.role !== 'BOWL' && impactBowl.role !== 'AR') {
+      weaknesses.push('Bowling-2nd Impact Sub offers no bowling — consider a bowler or AR');
+    }
+  } else if (!impactBat) {
     weaknesses.push('Impact Player slot is empty');
   }
 

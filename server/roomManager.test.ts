@@ -265,6 +265,156 @@ test('Accelerated Round allows nominating later-set players and skips already-so
   assert.equal(onBlock.acceleratedQueue.length, 0);
 });
 
+test('Non-host franchise owners can toggle Nominate Next and nominate players while spectators cannot', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'Host',
+    mode: 'mini_2027',
+    visibility: 'private',
+    franchiseId: 'RCB',
+  });
+  const { clientId: guestId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Guest Owner',
+    franchiseId: 'CSK',
+    asSpectator: false,
+  });
+  const { clientId: specId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Watcher',
+    franchiseId: null,
+    asSpectator: true,
+  });
+
+  manager.startAuction(created.roomCode, hostId, 1000);
+  const pool = getPoolForMode('mini_2027');
+  const targetA = pool[12];
+  const targetB = pool[15];
+
+  // Guest owner can nominate directly even when Nominate Next is off
+  const nomDirect = manager.nominatePlayer(created.roomCode, guestId, targetA.id, 1500);
+  assert.deepEqual(nomDirect.acceleratedQueue, [targetA.id]);
+
+  // Guest owner can toggle Nominate Next ON and nominate another player
+  const toggledOn = manager.toggleAcceleratedRound(created.roomCode, guestId, true, 1600);
+  assert.equal(toggledOn.isAcceleratedRound, true);
+  const nomSecond = manager.nominatePlayer(created.roomCode, guestId, targetB.id, 1700);
+  assert.deepEqual(nomSecond.acceleratedQueue, [targetA.id, targetB.id]);
+
+  // Spectator cannot toggle or nominate
+  assert.throws(
+    () => manager.toggleAcceleratedRound(created.roomCode, specId, false, 1800),
+    /Only franchise owners/i
+  );
+  assert.throws(
+    () => manager.nominatePlayer(created.roomCode, specId, pool[18].id, 1850),
+    /Only franchise owners/i
+  );
+});
+
+test('confirmPlayingXI syncs locked lineups and ratings server-side, auto-confirms CPUs, and blocks edits/others', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'Host',
+    mode: 'mini_2027',
+    visibility: 'private',
+    franchiseId: 'MI',
+  });
+  const { clientId: guestId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Guest',
+    franchiseId: 'CSK',
+    asSpectator: false,
+  });
+  const { clientId: specId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Spec',
+    franchiseId: null,
+    asSpectator: true,
+  });
+
+  manager.startAuction(created.roomCode, hostId, 1000);
+  const completed = manager.endAuction(created.roomCode, hostId, 2000);
+
+  // All 8 CPU teams auto-confirm on completion; human MI & CSK stay pending
+  assert.equal(completed.confirmedLineups.MI, undefined);
+  assert.equal(completed.confirmedLineups.CSK, undefined);
+  assert.equal(completed.confirmedLineups.RCB?.isCpuAuto, true);
+  assert.equal(Object.keys(completed.confirmedLineups).length, 8);
+
+  const miRoster = completed.franchises.MI.retainedPlayers;
+  const cskRoster = completed.franchises.CSK.retainedPlayers;
+
+  // Spectator & other owner cannot confirm MI
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(created.roomCode, specId, {
+        franchiseId: 'MI',
+        xiIds: miRoster.map((p) => p.id),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /Only this franchise owner/i
+  );
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(created.roomCode, guestId, {
+        franchiseId: 'MI',
+        xiIds: miRoster.map((p) => p.id),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /Only this franchise owner/i
+  );
+
+  // Host confirms MI -> server computes authoritative rating and broadcasts
+  const afterHost = manager.confirmPlayingXI(
+    created.roomCode,
+    hostId,
+    {
+      franchiseId: 'MI',
+      xiIds: miRoster.map((p) => p.id),
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    3000
+  );
+  assert.ok(afterHost.confirmedLineups.MI);
+  assert.equal(afterHost.confirmedLineups.MI.confirmedByName, 'Host');
+  assert.equal(afterHost.confirmedLineups.MI.isCpuAuto, false);
+  assert.ok(afterHost.confirmedLineups.MI.overallScore >= 1 && afterHost.confirmedLineups.MI.overallScore <= 10);
+
+  // Re-confirming MI is permanently blocked
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(created.roomCode, hostId, {
+        franchiseId: 'MI',
+        xiIds: miRoster.map((p) => p.id).reverse(),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /already confirmed and locked/i
+  );
+
+  // Guest confirms CSK -> now 10/10 confirmed
+  const afterGuest = manager.confirmPlayingXI(
+    created.roomCode,
+    guestId,
+    {
+      franchiseId: 'CSK',
+      xiIds: cskRoster.map((p) => p.id),
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    4000
+  );
+  assert.equal(Object.keys(afterGuest.confirmedLineups).length, 10);
+
+  // Export preserves confirmedLineups
+  const exported = manager.exportRoomSession(created.roomCode, hostId, 5000);
+  assert.equal(Object.keys(exported.confirmedLineups ?? {}).length, 10);
+});
+
 test('Host can export a paused/saved session and resume it with full state intact', () => {
   const manager = new RoomManager({ seedPublicRooms: false });
   const { clientId: hostId, snapshot: created } = manager.createRoom({

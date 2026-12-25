@@ -126,6 +126,7 @@ export function snapshotToSavedSession(
     franchises,
     feed: room.feed.slice(0, 80),
     trades: room.trades.slice(0, 40),
+    confirmedLineups: { ...(room.confirmedLineups ?? {}) },
     myFranchiseId: me?.franchiseId ?? null,
     myOwnerName: me?.name,
     sourceType,
@@ -338,6 +339,7 @@ export function buildAutoSaveSignature(room: RoomSnapshot, clientId: string | nu
     room.soldIds.length,
     room.unsoldIds.length,
     room.trades.length,
+    Object.keys(room.confirmedLineups ?? {}).sort().join(','),
     room.feed.length,
     me?.franchiseId ?? '',
   ].join('|');

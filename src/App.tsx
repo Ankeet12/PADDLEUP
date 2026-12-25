@@ -48,6 +48,7 @@ export default function App() {
     settleNow,
     jumpToNextSet,
     endAuction,
+    confirmPlayingXI,
     proposeTrade,
     respondTrade,
     commentTrade,
@@ -226,6 +227,7 @@ export default function App() {
           onSettleNow={settleNow}
           onNextSet={jumpToNextSet}
           onEndAuction={endAuction}
+          onConfirmLineup={confirmPlayingXI}
           onSelectFranchise={(fid) => selectFranchise(fid)}
           onProposeTrade={proposeTrade}
           onRespondTrade={respondTrade}

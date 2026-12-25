@@ -390,6 +390,15 @@ export function useAuctionSocket() {
   const settleNow = useCallback(() => send({ type: 'auction:settle' }), [send]);
   const jumpToNextSet = useCallback(() => send({ type: 'auction:next_set' }), [send]);
   const endAuction = useCallback(() => send({ type: 'auction:end' }), [send]);
+  const confirmPlayingXI = useCallback(
+    (params: {
+      franchiseId: FranchiseId;
+      xiIds: string[];
+      impactBatSecondId: string | null;
+      impactBowlSecondId: string | null;
+    }) => send({ type: 'xi:confirm', ...params }),
+    [send]
+  );
   const proposeTrade = useCallback(
     (params: {
       toFranchiseId: FranchiseId;
@@ -452,6 +461,7 @@ export function useAuctionSocket() {
     settleNow,
     jumpToNextSet,
     endAuction,
+    confirmPlayingXI,
     proposeTrade,
     respondTrade,
     commentTrade,

@@ -43,6 +43,7 @@ import type {
 import { buildRoomInviteUrl, copyTextToClipboard } from '../utils/shareLink';
 import { soundFx } from '../utils/soundFx';
 import { FilteredChatText } from './FilteredChatText';
+import { FinalLeaderboard } from './FinalLeaderboard';
 import { FranchiseCrest } from './FranchiseCrest';
 import { PlayingXIBuilder } from './PlayingXIBuilder';
 import { TradeCenterPanel } from './TradeCenterPanel';
@@ -68,6 +69,12 @@ interface LiveAuctionViewProps {
   onSettleNow: () => void;
   onNextSet: () => void;
   onEndAuction: () => void;
+  onConfirmLineup: (params: {
+    franchiseId: FranchiseId;
+    xiIds: string[];
+    impactBatSecondId: string | null;
+    impactBowlSecondId: string | null;
+  }) => void;
   onSelectFranchise: (franchiseId: FranchiseId) => void;
   onProposeTrade: (params: {
     toFranchiseId: FranchiseId;
@@ -111,6 +118,7 @@ export function LiveAuctionView({
   onSettleNow,
   onNextSet,
   onEndAuction,
+  onConfirmLineup,
   onSelectFranchise,
   onProposeTrade,
   onRespondTrade,
@@ -506,7 +514,8 @@ export function LiveAuctionView({
             </h1>
             <p className="mt-1 text-xs text-slate-400">
               {room.soldIds.length} players sold · {room.unsoldIds.length} unsold across{' '}
-              {room.totalSets} sets. Drag your Best Playing XI + Impact Sub below.
+              {room.totalSets} sets. Confirm your Best XI + dual Impact Subs below to reveal your
+              rating on the live leaderboard.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -530,6 +539,25 @@ export function LiveAuctionView({
           </div>
         </div>
 
+        {/* Live Multiplayer Ratings Leaderboard */}
+        <FinalLeaderboard
+          confirmedLineups={room.confirmedLineups ?? {}}
+          teams={Object.fromEntries(
+            FRANCHISES.map((f) => [
+              f.id,
+              {
+                franchiseId: f.id,
+                ownerName: room.franchises[f.id].ownerName,
+                isCpu: room.franchises[f.id].isCpu,
+                isMe: me?.franchiseId === f.id,
+              },
+            ])
+          ) as Record<FranchiseId, { franchiseId: FranchiseId; ownerName: string | null; isCpu: boolean; isMe: boolean }>}
+          playerById={playerById}
+          selectedFranchiseId={xiFranchiseId}
+          onSelectFranchise={(fid) => setXiFranchiseId(fid)}
+        />
+
         {/* Post-Auction Best Playing XI Drag-and-Drop & AI Rating */}
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -537,29 +565,44 @@ export function LiveAuctionView({
               className="text-xl font-bold text-white"
               style={{ fontFamily: 'var(--font-display)' }}
             >
-              Post-Auction Playing XI Builder & Rating
+              Post-Auction Playing XI Builder &amp; Rating
             </h2>
             <div className="grid grid-cols-5 gap-1.5 sm:grid-cols-10">
-              {FRANCHISES.map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setXiFranchiseId(f.id)}
-                  className={`cursor-pointer rounded-md border px-2.5 py-1 font-mono text-[11px] font-bold transition-colors ${
-                    xiFranchiseId === f.id
-                      ? 'border-amber-500 bg-amber-500/20 text-amber-300'
-                      : 'border-slate-800 bg-[#131C2E] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {f.shortName}
-                </button>
-              ))}
+              {FRANCHISES.map((f) => {
+                const isLocked = Boolean(room.confirmedLineups?.[f.id]);
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setXiFranchiseId(f.id)}
+                    className={`cursor-pointer rounded-md border px-2.5 py-1 font-mono text-[11px] font-bold transition-colors ${
+                      xiFranchiseId === f.id
+                        ? 'border-amber-500 bg-amber-500/20 text-amber-300'
+                        : isLocked
+                        ? 'border-emerald-500/40 bg-[#131C2E] text-emerald-300 hover:text-white'
+                        : 'border-slate-800 bg-[#131C2E] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {f.shortName}
+                    {isLocked ? ' ✓' : ''}
+                  </button>
+                );
+              })}
             </div>
           </div>
           <PlayingXIBuilder
             franchiseId={xiFranchiseId}
             roster={activeXiRoster}
             storageKey={`room:${room.roomCode}`}
+            remoteConfirmed={room.confirmedLineups?.[xiFranchiseId] ?? null}
+            canEdit={Boolean(!me?.isSpectator && me?.franchiseId === xiFranchiseId)}
+            ownerLabel={activeXiFranchiseState.ownerName}
+            onConfirm={(payload) =>
+              onConfirmLineup({
+                franchiseId: xiFranchiseId,
+                ...payload,
+              })
+            }
           />
         </section>
 
@@ -821,26 +864,28 @@ export function LiveAuctionView({
             {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
           </button>
 
+          {(!me?.isSpectator || isHost) && (
+            <button
+              type="button"
+              data-testid="toggle-accelerated-btn"
+              onClick={() => {
+                soundFx.unlock();
+                onToggleAccelerated(!room.isAcceleratedRound);
+              }}
+              title="Turn on to let owners pick/nominate which players come up next"
+              className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                room.isAcceleratedRound
+                  ? 'border-amber-500 bg-amber-500/20 text-amber-300'
+                  : 'border-slate-700 bg-[#0B111E] text-slate-200 hover:text-white'
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              {room.isAcceleratedRound ? 'Nominate On' : 'Nominate Next'}
+            </button>
+          )}
+
           {isHost && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                data-testid="toggle-accelerated-btn"
-                onClick={() => {
-                  soundFx.unlock();
-                  onToggleAccelerated(!room.isAcceleratedRound);
-                }}
-                title="Turn on to let owners pick/nominate which players come up next"
-                className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  room.isAcceleratedRound
-                    ? 'border-amber-500 bg-amber-500/20 text-amber-300'
-                    : 'border-slate-700 bg-[#0B111E] text-slate-200 hover:text-white'
-                }`}
-              >
-                <Zap className="h-3.5 w-3.5" />
-                {room.isAcceleratedRound ? 'Nominate On' : 'Nominate Next'}
-              </button>
-
               {room.phase === 'PAUSED' ? (
                 <button
                   type="button"
@@ -1722,7 +1767,7 @@ export function LiveAuctionView({
                       !isCurrent &&
                       !isSold &&
                       !isQueued &&
-                      ((room.isAcceleratedRound && !me?.isSpectator) || isHost);
+                      (!me?.isSpectator || isHost);
 
                     return (
                       <div

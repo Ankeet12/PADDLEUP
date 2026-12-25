@@ -192,6 +192,13 @@ type ClientIncomingMessage =
   | { type: 'auction:next_set' }
   | { type: 'auction:end' }
   | {
+      type: 'xi:confirm';
+      franchiseId: FranchiseId;
+      xiIds: string[];
+      impactBatSecondId: string | null;
+      impactBowlSecondId: string | null;
+    }
+  | {
       type: 'trade:propose';
       toFranchiseId: FranchiseId;
       offeredPlayerIds: string[];
@@ -537,6 +544,13 @@ async function startServer() {
               roomManager.jumpToNextSet(roomCode, clientId);
             } else if (msg.type === 'auction:end') {
               roomManager.endAuction(roomCode, clientId);
+            } else if (msg.type === 'xi:confirm') {
+              roomManager.confirmPlayingXI(roomCode, clientId, {
+                franchiseId: msg.franchiseId,
+                xiIds: msg.xiIds,
+                impactBatSecondId: msg.impactBatSecondId,
+                impactBowlSecondId: msg.impactBowlSecondId,
+              });
             } else if (msg.type === 'trade:propose') {
               roomManager.proposeTrade(roomCode, clientId, {
                 toFranchiseId: msg.toFranchiseId,

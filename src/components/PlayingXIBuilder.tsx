@@ -1,7 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, GripVertical, Sparkles, Star, Trash2, Zap } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Flame,
+  GripVertical,
+  Lock,
+  Shield,
+  Sparkles,
+  Star,
+  Trash2,
+} from 'lucide-react';
 import { ratePlayingXI, suggestBestPlayingXI } from '../shared/squadRater';
-import type { AuctionPlayer, FranchiseId } from '../shared/types';
+import type { AuctionPlayer, ConfirmedLineup, FranchiseId } from '../shared/types';
 import { FRANCHISE_MAP } from '../shared/franchises';
 import { FranchiseCrest } from './FranchiseCrest';
 
@@ -9,20 +20,35 @@ interface PlayingXIBuilderProps {
   franchiseId: FranchiseId;
   roster: AuctionPlayer[];
   storageKey?: string;
+  remoteConfirmed?: ConfirmedLineup | null;
+  canEdit?: boolean;
+  ownerLabel?: string | null;
+  onConfirm?: (payload: {
+    xiIds: string[];
+    impactBatSecondId: string | null;
+    impactBowlSecondId: string | null;
+  }) => void;
 }
 
 interface SavedLineup {
   xiIds: string[];
-  impactId: string | null;
+  impactBatSecondId: string | null;
+  impactBowlSecondId: string | null;
   isCustom: boolean;
+  isConfirmed: boolean;
+  // Legacy compatibility when reading pre-dual-impact drafts from localStorage
+  impactId?: string | null;
 }
 
 type DraftMap = Partial<Record<FranchiseId, SavedLineup>>;
 
 type DragPayload =
   | { source: 'xi'; index: number; playerId: string }
-  | { source: 'impact'; playerId: string }
+  | { source: 'impactBat'; playerId: string }
+  | { source: 'impactBowl'; playerId: string }
   | { source: 'bench'; playerId: string };
+
+type ImpactSlot = 'bat' | 'bowl';
 
 const DRAFTS_STORAGE_PREFIX = 'paddleup_xi_drafts_v1:';
 
@@ -47,26 +73,70 @@ function writeStoredDrafts(fullKey: string, drafts: DraftMap): void {
   }
 }
 
-function reconcileLineup(saved: SavedLineup, rosterIds: Set<string>): SavedLineup {
+function buildSuggestedLineup(roster: AuctionPlayer[]): SavedLineup {
+  const suggested = suggestBestPlayingXI(roster, 4);
+  return {
+    xiIds: suggested.xiIds,
+    impactBatSecondId: suggested.impactBatSecondId,
+    impactBowlSecondId: suggested.impactBowlSecondId,
+    isCustom: false,
+    isConfirmed: false,
+  };
+}
+
+function reconcileLineup(
+  saved: SavedLineup,
+  rosterIds: Set<string>,
+  playerMap: Map<string, AuctionPlayer>
+): SavedLineup {
   const seen = new Set<string>();
   const xiIds: string[] = [];
-  for (const id of saved.xiIds) {
+  for (const id of saved.xiIds ?? []) {
     if (rosterIds.has(id) && !seen.has(id) && xiIds.length < 11) {
       seen.add(id);
       xiIds.push(id);
     }
   }
-  const impactId =
-    saved.impactId && rosterIds.has(saved.impactId) && !seen.has(saved.impactId)
-      ? saved.impactId
-      : null;
-  return { xiIds, impactId, isCustom: saved.isCustom };
+
+  let rawBat = saved.impactBatSecondId;
+  let rawBowl = saved.impactBowlSecondId;
+
+  // Migrate legacy single impactId drafts cleanly into the matching slot
+  if (rawBat === undefined && rawBowl === undefined && saved.impactId) {
+    const legacyPlayer = playerMap.get(saved.impactId);
+    if (legacyPlayer?.role === 'BOWL') {
+      rawBat = null;
+      rawBowl = saved.impactId;
+    } else {
+      rawBat = saved.impactId;
+      rawBowl = null;
+    }
+  }
+
+  const impactBatSecondId =
+    rawBat && rosterIds.has(rawBat) && !seen.has(rawBat) ? rawBat : null;
+  if (impactBatSecondId) seen.add(impactBatSecondId);
+
+  const impactBowlSecondId =
+    rawBowl && rosterIds.has(rawBowl) && !seen.has(rawBowl) ? rawBowl : null;
+
+  return {
+    xiIds,
+    impactBatSecondId,
+    impactBowlSecondId,
+    isCustom: Boolean(saved.isCustom),
+    isConfirmed: Boolean(saved.isConfirmed),
+  };
 }
 
 export function PlayingXIBuilder({
   franchiseId,
   roster,
   storageKey = 'default',
+  remoteConfirmed = null,
+  canEdit = true,
+  ownerLabel = null,
+  onConfirm,
 }: PlayingXIBuilderProps) {
   const fullStorageKey = `${DRAFTS_STORAGE_PREFIX}${storageKey}`;
   const [draftState, setDraftState] = useState<{ key: string; drafts: DraftMap }>(() => ({
@@ -97,34 +167,38 @@ export function PlayingXIBuilder({
   const storedForTeam = activeDrafts[franchiseId];
 
   const currentLineup = useMemo<SavedLineup>(() => {
-    if (storedForTeam && storedForTeam.isCustom) {
-      return reconcileLineup(storedForTeam, rosterIds);
+    if (remoteConfirmed) {
+      return {
+        xiIds: remoteConfirmed.xiIds,
+        impactBatSecondId: remoteConfirmed.impactBatSecondId,
+        impactBowlSecondId: remoteConfirmed.impactBowlSecondId,
+        isCustom: true,
+        isConfirmed: true,
+      };
     }
-    const suggested = suggestBestPlayingXI(roster, 4);
-    return {
-      xiIds: suggested.xiIds,
-      impactId: suggested.impactPlayerId,
-      isCustom: false,
-    };
-  }, [storedForTeam, rosterIds, roster]);
+    if (storedForTeam && (storedForTeam.isCustom || storedForTeam.isConfirmed)) {
+      return reconcileLineup(storedForTeam, rosterIds, playerMap);
+    }
+    return buildSuggestedLineup(roster);
+  }, [remoteConfirmed, storedForTeam, rosterIds, playerMap, roster]);
 
-  const { xiIds, impactId, isCustom } = currentLineup;
+  const { xiIds, impactBatSecondId, impactBowlSecondId, isCustom } = currentLineup;
+  const isConfirmed = Boolean(remoteConfirmed) || currentLineup.isConfirmed;
+  const isWaitingForOtherOwner = !isConfirmed && !canEdit;
 
   const commitLineup = (updater: (prev: SavedLineup) => SavedLineup) => {
+    if (!canEdit || remoteConfirmed) return;
     setDraftState((prev) => {
       const baseDrafts = prev.key === fullStorageKey ? prev.drafts : readStoredDrafts(fullStorageKey);
       const existing = baseDrafts[franchiseId];
       const baseLineup: SavedLineup =
-        existing && existing.isCustom
-          ? reconcileLineup(existing, rosterIds)
-          : (() => {
-              const suggested = suggestBestPlayingXI(roster, 4);
-              return {
-                xiIds: suggested.xiIds,
-                impactId: suggested.impactPlayerId,
-                isCustom: false,
-              };
-            })();
+        existing && (existing.isCustom || existing.isConfirmed)
+          ? reconcileLineup(existing, rosterIds, playerMap)
+          : buildSuggestedLineup(roster);
+
+      // Hard lock: once confirmed, no mutations are permitted
+      if (baseLineup.isConfirmed) return prev;
+
       const nextLineup = updater(baseLineup);
       const nextDrafts: DraftMap = {
         ...baseDrafts,
@@ -140,73 +214,174 @@ export function PlayingXIBuilder({
     [xiIds, playerMap]
   );
 
-  const impactPlayer = impactId ? playerMap.get(impactId) ?? null : null;
+  const impactBatSecondPlayer = impactBatSecondId
+    ? playerMap.get(impactBatSecondId) ?? null
+    : null;
+  const impactBowlSecondPlayer = impactBowlSecondId
+    ? playerMap.get(impactBowlSecondId) ?? null
+    : null;
+
+  const overseasInXi = useMemo(
+    () => xiPlayers.filter((p) => p.isOverseas).length,
+    [xiPlayers]
+  );
 
   const benchPlayers = useMemo(() => {
     const active = new Set<string>(xiIds);
-    if (impactId) active.add(impactId);
+    if (impactBatSecondId) active.add(impactBatSecondId);
+    if (impactBowlSecondId) active.add(impactBowlSecondId);
     return roster.filter((p) => !active.has(p.id));
-  }, [roster, xiIds, impactId]);
+  }, [roster, xiIds, impactBatSecondId, impactBowlSecondId]);
 
-  const report = useMemo(
-    () => ratePlayingXI(xiPlayers, impactPlayer),
-    [xiPlayers, impactPlayer]
-  );
+  // Only compute rating when confirmed so pre-confirm state never leaks scores
+  const report = useMemo(() => {
+    if (remoteConfirmed) {
+      return {
+        overallScore: remoteConfirmed.overallScore,
+        grade: remoteConfirmed.grade,
+        subScores: remoteConfirmed.subScores,
+        overseasInXi: remoteConfirmed.overseasInXi,
+        hasKeeper: remoteConfirmed.hasKeeper,
+        bowlingOptionsCount: remoteConfirmed.bowlingOptionsCount,
+        projectedTotal: remoteConfirmed.projectedTotal,
+        strengths: remoteConfirmed.strengths,
+        weaknesses: remoteConfirmed.weaknesses,
+      };
+    }
+    return isConfirmed
+      ? ratePlayingXI(xiPlayers, impactBatSecondPlayer, impactBowlSecondPlayer)
+      : null;
+  }, [remoteConfirmed, isConfirmed, xiPlayers, impactBatSecondPlayer, impactBowlSecondPlayer]);
+
+  const requiredXi = Math.min(11, roster.length);
+  const canConfirm = canEdit && !isConfirmed && xiPlayers.length > 0 && xiPlayers.length >= requiredXi;
 
   const handleAutoPick = () => {
-    const suggested = suggestBestPlayingXI(roster, 4);
-    commitLineup(() => ({
-      xiIds: suggested.xiIds,
-      impactId: suggested.impactPlayerId,
-      isCustom: false,
-    }));
+    if (!canEdit || isConfirmed) return;
+    commitLineup(() => buildSuggestedLineup(roster));
+  };
+
+  const handleConfirm = () => {
+    if (!canConfirm) return;
+    if (onConfirm) {
+      onConfirm({
+        xiIds: currentLineup.xiIds,
+        impactBatSecondId: currentLineup.impactBatSecondId,
+        impactBowlSecondId: currentLineup.impactBowlSecondId,
+      });
+    } else {
+      commitLineup((prev) => ({
+        ...prev,
+        isConfirmed: true,
+      }));
+    }
+    setDragState(null);
   };
 
   const assignToXi = (playerId: string, targetIndex?: number) => {
+    if (isConfirmed) return;
     commitLineup((prev) => {
-      const nextImpact = prev.impactId === playerId ? null : prev.impactId;
+      const nextBat = prev.impactBatSecondId === playerId ? null : prev.impactBatSecondId;
+      const nextBowl = prev.impactBowlSecondId === playerId ? null : prev.impactBowlSecondId;
       const cleaned = prev.xiIds.filter((id) => id !== playerId);
       if (targetIndex !== undefined && targetIndex >= 0 && targetIndex <= cleaned.length) {
         if (prev.xiIds.length >= 11 && !prev.xiIds.includes(playerId)) {
           const copy = [...prev.xiIds];
           copy[Math.min(targetIndex, copy.length - 1)] = playerId;
-          return { xiIds: copy.slice(0, 11), impactId: nextImpact, isCustom: true };
+          return {
+            xiIds: copy.slice(0, 11),
+            impactBatSecondId: nextBat,
+            impactBowlSecondId: nextBowl,
+            isCustom: true,
+            isConfirmed: false,
+          };
         }
         cleaned.splice(targetIndex, 0, playerId);
-        return { xiIds: cleaned.slice(0, 11), impactId: nextImpact, isCustom: true };
+        return {
+          xiIds: cleaned.slice(0, 11),
+          impactBatSecondId: nextBat,
+          impactBowlSecondId: nextBowl,
+          isCustom: true,
+          isConfirmed: false,
+        };
       }
       if (cleaned.length >= 11) {
-        return { ...prev, impactId: nextImpact, isCustom: true };
+        return {
+          ...prev,
+          impactBatSecondId: nextBat,
+          impactBowlSecondId: nextBowl,
+          isCustom: true,
+          isConfirmed: false,
+        };
       }
-      return { xiIds: [...cleaned, playerId], impactId: nextImpact, isCustom: true };
+      return {
+        xiIds: [...cleaned, playerId],
+        impactBatSecondId: nextBat,
+        impactBowlSecondId: nextBowl,
+        isCustom: true,
+        isConfirmed: false,
+      };
     });
   };
 
-  const assignToImpact = (playerId: string) => {
-    commitLineup((prev) => ({
-      xiIds: prev.xiIds.filter((id) => id !== playerId),
-      impactId: playerId,
-      isCustom: true,
-    }));
+  const assignToImpact = (slot: ImpactSlot, playerId: string) => {
+    if (isConfirmed) return;
+    commitLineup((prev) => {
+      const xiWithout = prev.xiIds.filter((id) => id !== playerId);
+      if (slot === 'bat') {
+        const swappedBowl =
+          prev.impactBowlSecondId === playerId
+            ? prev.impactBatSecondId && prev.impactBatSecondId !== playerId
+              ? prev.impactBatSecondId
+              : null
+            : prev.impactBowlSecondId;
+        return {
+          xiIds: xiWithout,
+          impactBatSecondId: playerId,
+          impactBowlSecondId: swappedBowl,
+          isCustom: true,
+          isConfirmed: false,
+        };
+      }
+      const swappedBat =
+        prev.impactBatSecondId === playerId
+          ? prev.impactBowlSecondId && prev.impactBowlSecondId !== playerId
+            ? prev.impactBowlSecondId
+            : null
+          : prev.impactBatSecondId;
+      return {
+        xiIds: xiWithout,
+        impactBatSecondId: swappedBat,
+        impactBowlSecondId: playerId,
+        isCustom: true,
+        isConfirmed: false,
+      };
+    });
   };
 
-  const clearImpact = () => {
+  const clearImpact = (slot: ImpactSlot) => {
+    if (isConfirmed) return;
     commitLineup((prev) => ({
       ...prev,
-      impactId: null,
+      impactBatSecondId: slot === 'bat' ? null : prev.impactBatSecondId,
+      impactBowlSecondId: slot === 'bowl' ? null : prev.impactBowlSecondId,
       isCustom: true,
+      isConfirmed: false,
     }));
   };
 
   const removeFromXi = (playerId: string) => {
+    if (isConfirmed) return;
     commitLineup((prev) => ({
       ...prev,
       xiIds: prev.xiIds.filter((id) => id !== playerId),
       isCustom: true,
+      isConfirmed: false,
     }));
   };
 
   const moveXiSlot = (index: number, delta: -1 | 1) => {
+    if (isConfirmed) return;
     const nextIdx = index + delta;
     commitLineup((prev) => {
       if (nextIdx < 0 || nextIdx >= prev.xiIds.length) return prev;
@@ -214,12 +389,12 @@ export function PlayingXIBuilder({
       const temp = copy[index];
       copy[index] = copy[nextIdx];
       copy[nextIdx] = temp;
-      return { ...prev, xiIds: copy, isCustom: true };
+      return { ...prev, xiIds: copy, isCustom: true, isConfirmed: false };
     });
   };
 
   const handleDropOnXiSlot = (targetIndex: number) => {
-    if (!dragState) return;
+    if (isConfirmed || !dragState) return;
     if (dragState.source === 'xi') {
       commitLineup((prev) => {
         if (dragState.index === targetIndex || targetIndex < 0 || targetIndex >= prev.xiIds.length) {
@@ -228,7 +403,7 @@ export function PlayingXIBuilder({
         const copy = [...prev.xiIds];
         const [moved] = copy.splice(dragState.index, 1);
         copy.splice(targetIndex, 0, moved);
-        return { ...prev, xiIds: copy, isCustom: true };
+        return { ...prev, xiIds: copy, isCustom: true, isConfirmed: false };
       });
     } else {
       assignToXi(dragState.playerId, targetIndex);
@@ -236,30 +411,159 @@ export function PlayingXIBuilder({
     setDragState(null);
   };
 
-  const handleDropOnImpact = () => {
-    if (!dragState) return;
-    assignToImpact(dragState.playerId);
+  const handleDropOnImpact = (slot: ImpactSlot) => {
+    if (isConfirmed || !dragState) return;
+    assignToImpact(slot, dragState.playerId);
     setDragState(null);
   };
 
   const handleDropOnBench = () => {
-    if (!dragState) return;
+    if (isConfirmed || !dragState) return;
     if (dragState.source === 'xi') {
       removeFromXi(dragState.playerId);
-    } else if (dragState.source === 'impact') {
-      clearImpact();
+    } else if (dragState.source === 'impactBat') {
+      clearImpact('bat');
+    } else if (dragState.source === 'impactBowl') {
+      clearImpact('bowl');
     }
     setDragState(null);
   };
 
   const info = FRANCHISE_MAP[franchiseId];
 
+  if (isWaitingForOtherOwner) {
+    return (
+      <section
+        data-testid="playing-xi-builder"
+        className="rounded-xl border border-slate-800 bg-[#131C2E] p-5 sm:p-6"
+      >
+        <div className="flex items-center gap-3 border-b border-slate-800 pb-4">
+          <FranchiseCrest franchiseId={franchiseId} size="md" />
+          <div>
+            <h3
+              className="text-xl font-bold text-white"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              {info.name} — Best Playing XI & Impact Subs
+            </h3>
+            <p className="text-xs text-slate-400">
+              Controlled by {ownerLabel ?? 'Franchise Owner'}
+            </p>
+          </div>
+        </div>
+        <div
+          data-testid="waiting-for-owner-panel"
+          className="mt-5 flex flex-col items-center justify-center rounded-xl border border-dashed border-amber-500/40 bg-[#0B111E] px-6 py-12 text-center"
+        >
+          <Lock className="h-8 w-8 text-amber-400" />
+          <h4 className="mt-3 text-base font-bold text-white">
+            Waiting for {ownerLabel ?? 'Owner'} to Confirm
+          </h4>
+          <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-400">
+            Their custom Starting XI, dual Impact Subs (If Batting 2nd &amp; If Bowling 2nd), and
+            AI rating stay hidden until they click Confirm Best XI + Impact. Once locked, it
+            appears here live and on the leaderboard.
+          </p>
+        </div>
+      </section>
+    );
+  }
+
+  const renderImpactSlotCard = (slot: ImpactSlot) => {
+    const isBat = slot === 'bat';
+    const player = isBat ? impactBatSecondPlayer : impactBowlSecondPlayer;
+    const testId = isBat ? 'impact-bat-second-dropzone' : 'impact-bowl-second-dropzone';
+    const dragSource = isBat ? 'impactBat' : 'impactBowl';
+    const label = isBat ? 'If Batting 2nd' : 'If Bowling 2nd';
+    const hint = isBat ? 'Chasing · Batter / Finisher' : 'Defending · Bowler / AR';
+    const accentBorder = isBat
+      ? isConfirmed
+        ? 'border-amber-500/35 bg-[#131C2E]/70'
+        : 'border-dashed border-amber-500/50 bg-[#131C2E]/80'
+      : isConfirmed
+      ? 'border-sky-500/35 bg-[#131C2E]/70'
+      : 'border-dashed border-sky-500/50 bg-[#131C2E]/80';
+    const accentText = isBat ? 'text-amber-400' : 'text-sky-400';
+    const illegalOverseas = Boolean(player?.isOverseas && overseasInXi >= 4);
+
+    return (
+      <div
+        data-testid={testId}
+        onDragOver={isConfirmed ? undefined : (e) => e.preventDefault()}
+        onDrop={isConfirmed ? undefined : () => handleDropOnImpact(slot)}
+        className={`rounded-lg border p-3 ${accentBorder}`}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <span className={`inline-flex items-center gap-1.5 text-xs font-bold ${accentText}`}>
+              {isBat ? <Flame className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
+              {label}
+            </span>
+            <p className="mt-0.5 text-[11px] text-slate-400">{hint}</p>
+          </div>
+          {player && !isConfirmed && (
+            <button
+              type="button"
+              aria-label={`Clear ${label} Impact Sub`}
+              onClick={() => clearImpact(slot)}
+              className="cursor-pointer text-[11px] text-slate-400 hover:text-rose-300"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        {player ? (
+          <div
+            draggable={!isConfirmed}
+            onDragStart={
+              isConfirmed
+                ? undefined
+                : () => setDragState({ source: dragSource, playerId: player.id })
+            }
+            className={`mt-2 flex items-center justify-between gap-2 rounded-md border bg-[#0B111E] px-2.5 py-2 text-xs ${
+              isConfirmed ? 'border-slate-800' : 'cursor-grab border-slate-700'
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              {!isConfirmed && <GripVertical className="h-3.5 w-3.5 shrink-0 text-slate-500" />}
+              <div className="min-w-0">
+                <div className="truncate font-bold text-white">{player.name}</div>
+                <div
+                  className={`font-mono text-[11px] ${
+                    illegalOverseas ? 'text-rose-400' : 'text-slate-400'
+                  }`}
+                >
+                  {player.role} · {player.isOverseas ? `${player.country} (OS)` : 'IND'}
+                  {player.role === 'BOWL'
+                    ? ` · Econ ${player.economy?.toFixed(2) ?? '—'}`
+                    : ` · SR ${player.strikeRate?.toFixed(0) ?? '—'}`}
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <p className="mt-2 rounded-md border border-slate-800/80 bg-[#0B111E]/50 px-2.5 py-2 text-[11px] text-slate-400">
+            {isConfirmed ? (
+              'No Impact Sub assigned.'
+            ) : (
+              <>
+                Drag a player here or click{' '}
+                <strong className="text-slate-200">{isBat ? '+Bat 2nd' : '+Bowl 2nd'}</strong> on
+                the bench.
+              </>
+            )}
+          </p>
+        )}
+      </div>
+    );
+  };
+
   return (
     <section
       data-testid="playing-xi-builder"
       className="rounded-xl border border-slate-800 bg-[#131C2E] p-5 sm:p-6"
     >
-      {/* Header & Auto-Pick */}
+      {/* Header & Controls */}
       <div className="flex flex-col justify-between gap-4 border-b border-slate-800 pb-4 sm:flex-row sm:items-center">
         <div className="flex items-center gap-3">
           <FranchiseCrest franchiseId={franchiseId} size="md" />
@@ -268,173 +572,239 @@ export function PlayingXIBuilder({
               className="text-xl font-bold text-white"
               style={{ fontFamily: 'var(--font-display)' }}
             >
-              {info.name} — Best Playing XI & AI Squad Rater
+              {info.name} — Best Playing XI & Impact Subs
             </h3>
             <p className="text-xs text-slate-400">
-              Drag and drop players between Bench, Batting Order (#1–#11), and Impact Player to
-              recalculate your rating out of 10.
-              {isCustom && (
-                <span
-                  data-testid="custom-xi-indicator"
-                  className="ml-2 inline-block whitespace-nowrap font-semibold text-amber-400"
-                >
-                  · Custom XI saved
-                </span>
+              {isConfirmed ? (
+                'Final lineup locked. Your AI Squad Rating is revealed below.'
+              ) : (
+                <>
+                  AI has pre-picked your Starting XI and dual Impact Subs. Customize freely, then
+                  confirm to reveal your rating and lock the lineup.
+                  {isCustom && (
+                    <span
+                      data-testid="custom-xi-indicator"
+                      className="ml-2 inline-block whitespace-nowrap font-semibold text-amber-400"
+                    >
+                      · Draft customized
+                    </span>
+                  )}
+                </>
               )}
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          data-testid="autopick-xi-btn"
-          onClick={handleAutoPick}
-          className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 transition-colors hover:bg-amber-400"
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          Auto-Pick Optimal XI
-        </button>
+        {isConfirmed ? (
+          <div
+            data-testid="xi-confirmed-badge"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs font-bold text-emerald-300"
+          >
+            <Lock className="h-3.5 w-3.5" />
+            {remoteConfirmed?.isCpuAuto
+              ? 'CPU Auto-Confirmed'
+              : remoteConfirmed
+              ? `Confirmed by ${remoteConfirmed.confirmedByName}`
+              : 'Confirmed & Locked'}
+          </div>
+        ) : (
+          <button
+            type="button"
+            data-testid="autopick-xi-btn"
+            onClick={handleAutoPick}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-3.5 py-2 text-xs font-bold text-amber-400 transition-colors hover:border-amber-500 hover:text-amber-300"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Auto-Pick Optimal XI
+          </button>
+        )}
       </div>
 
-      {/* Automated 10-Point Squad Rater Telemetry */}
+      {/* Top Panel: Locked Pre-Confirm Gate OR Revealed AI Rating */}
       <div className="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <div className="rounded-xl border border-amber-500/40 bg-[#0B111E] p-4 lg:col-span-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-400">AI Squad Rating</span>
-            <span className="font-mono text-xs font-bold text-amber-400">{report.grade}</span>
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span
-              data-testid="squad-rating-score"
-              className="font-mono text-4xl font-extrabold tabular-nums text-white"
-            >
-              {report.overallScore.toFixed(1)}
-            </span>
-            <span className="font-mono text-sm font-bold text-slate-400">/ 10</span>
-          </div>
-          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-slate-300">
-            <span>XI: {xiPlayers.length}/11</span>
-            <span>·</span>
-            <span className={report.overseasInXi > 4 ? 'text-rose-400 font-bold' : ''}>
-              Overseas: {report.overseasInXi}/4
-            </span>
-            <span>·</span>
-            <span>Est. Score: {report.projectedTotal}</span>
-          </div>
-
-          <div className="mt-4 space-y-2 border-t border-slate-800 pt-3 text-xs">
-            {[
-              { label: 'Batting Depth', value: report.subScores.battingDepth },
-              { label: 'Bowling Variety', value: report.subScores.bowlingVariety },
-              { label: 'IPL Pedigree', value: report.subScores.pedigree },
-              { label: 'XI Balance', value: report.subScores.balance },
-            ].map((m) => (
-              <div key={m.label}>
-                <div className="flex justify-between font-mono text-[11px] tabular-nums">
-                  <span className="text-slate-400">{m.label}</span>
-                  <span className="font-bold text-slate-200">{m.value.toFixed(1)}/10</span>
-                </div>
-                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className="h-full rounded-full bg-amber-500 transition-all duration-200"
-                    style={{ width: `${Math.min(100, m.value * 10)}%` }}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Strengths & Gaps */}
-        <div className="flex flex-col justify-between rounded-xl border border-slate-800 bg-[#0B111E] p-4 lg:col-span-8">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <h4 className="flex items-center gap-1.5 text-xs font-bold text-emerald-400">
-                <Star className="h-3.5 w-3.5" />
-                Tactical Strengths
-              </h4>
-              <ul className="mt-2 space-y-1.5 text-xs text-slate-300">
-                {report.strengths.length > 0 ? (
-                  report.strengths.map((s, idx) => (
-                    <li key={idx} className="leading-relaxed">
-                      · {s}
-                    </li>
-                  ))
-                ) : (
-                  <li className="text-slate-500">Add players to evaluate tactical strengths.</li>
-                )}
-              </ul>
-            </div>
-            <div>
-              <h4 className="text-xs font-bold text-amber-400">Gaps & Adjustments</h4>
-              <ul className="mt-2 space-y-1.5 text-xs text-slate-300">
-                {report.weaknesses.length > 0 ? (
-                  report.weaknesses.map((w, idx) => (
-                    <li key={idx} className="leading-relaxed">
-                      · {w}
-                    </li>
-                  ))
-                ) : (
-                  <li className="text-emerald-300">
-                    Complete balance — 11 players, keeper covered, 5+ bowling options, ≤4 overseas.
-                  </li>
-                )}
-              </ul>
-            </div>
-          </div>
-
-          {/* Impact Player Drop Zone */}
+        {!isConfirmed || !report ? (
           <div
-            data-testid="impact-player-dropzone"
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={handleDropOnImpact}
-            className="mt-4 rounded-lg border border-dashed border-amber-500/50 bg-[#131C2E]/80 p-3"
+            data-testid="rating-locked-panel"
+            className="flex flex-col justify-between rounded-xl border border-amber-500/40 bg-[#0B111E] p-4 lg:col-span-4"
           >
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-400">
-                <Zap className="h-3.5 w-3.5" />
-                Impact Player Sub (12th Man)
-              </span>
-              {impactPlayer && (
-                <button
-                  type="button"
-                  onClick={clearImpact}
-                  className="cursor-pointer text-[11px] text-slate-400 hover:text-rose-300"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-            {impactPlayer ? (
-              <div
-                draggable
-                onDragStart={() =>
-                  setDragState({ source: 'impact', playerId: impactPlayer.id })
-                }
-                className="mt-2 flex cursor-grab items-center justify-between rounded-md border border-slate-700 bg-[#0B111E] px-3 py-2 text-xs"
-              >
-                <div className="flex items-center gap-2">
-                  <GripVertical className="h-3.5 w-3.5 text-slate-500" />
-                  <span className="font-bold text-white">{impactPlayer.name}</span>
-                  <span className="text-slate-400">
-                    {impactPlayer.role} · {impactPlayer.isOverseas ? impactPlayer.country : 'IND'}
+            <div>
+              <div className="flex items-center gap-2 text-xs font-bold text-amber-400">
+                <Lock className="h-3.5 w-3.5" />
+                Rating Hidden Until Confirmed
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-300">
+                Finalize your batting order (#1–#11) and pick both situational Impact Subs. Your
+                score out of 10 is revealed only after you lock this lineup.
+              </p>
+
+              <div className="mt-4 space-y-2 border-t border-slate-800 pt-3 font-mono text-[11px] tabular-nums">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">Starting XI</span>
+                  <span
+                    className={`font-bold ${
+                      xiPlayers.length >= requiredXi ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  >
+                    {xiPlayers.length}/{requiredXi}
                   </span>
                 </div>
-                <span className="font-mono text-[11px] text-slate-300">
-                  {impactPlayer.roleTag ?? impactPlayer.statsSummary}
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">Overseas in XI</span>
+                  <span
+                    className={`font-bold ${
+                      overseasInXi > 4 ? 'text-rose-400' : 'text-slate-200'
+                    }`}
+                  >
+                    {overseasInXi}/4
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">If Batting 2nd</span>
+                  <span className="truncate font-semibold text-amber-300">
+                    {impactBatSecondPlayer ? impactBatSecondPlayer.name : 'Not set'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">If Bowling 2nd</span>
+                  <span className="truncate font-semibold text-sky-300">
+                    {impactBowlSecondPlayer ? impactBowlSecondPlayer.name : 'Not set'}
+                  </span>
+                </div>
               </div>
-            ) : (
-              <p className="mt-1.5 text-[11px] text-slate-400">
-                Drag a player here or click <strong className="text-slate-200">+Sub</strong> on any
-                bench player.
+            </div>
+
+            <div className="mt-4">
+              <button
+                type="button"
+                data-testid="confirm-xi-btn"
+                disabled={!canConfirm}
+                onClick={handleConfirm}
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                Confirm Best XI + Impact
+              </button>
+              <p className="mt-1.5 text-center text-[11px] text-slate-500">
+                {xiPlayers.length < requiredXi
+                  ? `Fill ${requiredXi - xiPlayers.length} more XI slot(s) to confirm.`
+                  : 'Once confirmed, no changes can be made.'}
               </p>
-            )}
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-emerald-500/40 bg-[#0B111E] p-4 lg:col-span-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-400">AI Squad Rating</span>
+              <span className="font-mono text-xs font-bold text-amber-400">{report.grade}</span>
+            </div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span
+                data-testid="squad-rating-score"
+                className="font-mono text-4xl font-extrabold tabular-nums text-white"
+              >
+                {report.overallScore.toFixed(1)}
+              </span>
+              <span className="font-mono text-sm font-bold text-slate-400">/ 10</span>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-slate-300">
+              <span>XI: {xiPlayers.length}/11</span>
+              <span>·</span>
+              <span className={report.overseasInXi > 4 ? 'font-bold text-rose-400' : ''}>
+                Overseas: {report.overseasInXi}/4
+              </span>
+              <span>·</span>
+              <span>Est. Score: {report.projectedTotal}</span>
+            </div>
+
+            <div className="mt-4 space-y-2 border-t border-slate-800 pt-3 text-xs">
+              {[
+                { label: 'Batting Depth', value: report.subScores.battingDepth },
+                { label: 'Bowling Variety', value: report.subScores.bowlingVariety },
+                { label: 'IPL Pedigree', value: report.subScores.pedigree },
+                { label: 'XI Balance', value: report.subScores.balance },
+              ].map((m) => (
+                <div key={m.label}>
+                  <div className="flex justify-between font-mono text-[11px] tabular-nums">
+                    <span className="text-slate-400">{m.label}</span>
+                    <span className="font-bold text-slate-200">{m.value.toFixed(1)}/10</span>
+                  </div>
+                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-amber-500 transition-all duration-200"
+                      style={{ width: `${Math.min(100, m.value * 10)}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Right Panel: Dual Impact Sub Slots (+ Strengths & Gaps ONLY after confirm) */}
+        <div className="flex flex-col justify-between rounded-xl border border-slate-800 bg-[#0B111E] p-4 lg:col-span-8">
+          {isConfirmed && report ? (
+            <div className="mb-4 grid grid-cols-1 gap-4 border-b border-slate-800 pb-4 sm:grid-cols-2">
+              <div>
+                <h4 className="flex items-center gap-1.5 text-xs font-bold text-emerald-400">
+                  <Star className="h-3.5 w-3.5" />
+                  Tactical Strengths
+                </h4>
+                <ul className="mt-2 space-y-1.5 text-xs text-slate-300">
+                  {report.strengths.length > 0 ? (
+                    report.strengths.map((s, idx) => (
+                      <li key={idx} className="leading-relaxed">
+                        · {s}
+                      </li>
+                    ))
+                  ) : (
+                    <li className="text-slate-500">No standout tactical strengths recorded.</li>
+                  )}
+                </ul>
+              </div>
+              <div>
+                <h4 className="text-xs font-bold text-amber-400">Gaps & Adjustments</h4>
+                <ul className="mt-2 space-y-1.5 text-xs text-slate-300">
+                  {report.weaknesses.length > 0 ? (
+                    report.weaknesses.map((w, idx) => (
+                      <li key={idx} className="leading-relaxed">
+                        · {w}
+                      </li>
+                    ))
+                  ) : (
+                    <li className="text-emerald-300">
+                      Complete balance — 11 players, keeper covered, both Impact Subs ready, ≤4
+                      overseas.
+                    </li>
+                  )}
+                </ul>
+              </div>
+            </div>
+          ) : (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-bold text-white">
+                  Dual Impact Player Slots (IPL Toss Scenarios)
+                </h4>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  Pick one specialist for chasing and a separate specialist for defending.
+                  {overseasInXi >= 4 && (
+                    <span className="ml-1 font-semibold text-amber-400">
+                      4 overseas in XI — subs must be domestic (IND).
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {renderImpactSlotCard('bat')}
+            {renderImpactSlotCard('bowl')}
           </div>
         </div>
       </div>
 
-      {/* Interactive Batting Order XI + Bench */}
+      {/* Playing XI + Bench */}
       <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Playing XI (11 Slots) */}
         <div className="lg:col-span-7">
@@ -442,7 +812,9 @@ export function PlayingXIBuilder({
             <h4 className="text-xs font-bold tracking-wide text-slate-300">
               Starting Playing XI Batting Order ({xiPlayers.length}/11)
             </h4>
-            <span className="text-[11px] text-slate-400">Drag rows to reorder or swap</span>
+            <span className="text-[11px] text-slate-400">
+              {isConfirmed ? 'Lineup locked' : 'Drag rows to reorder or swap'}
+            </span>
           </div>
 
           <div className="mt-2 space-y-1.5">
@@ -452,8 +824,8 @@ export function PlayingXIBuilder({
                 <div
                   key={idx}
                   data-testid={`xi-slot-${idx + 1}`}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={() => handleDropOnXiSlot(idx)}
+                  onDragOver={isConfirmed ? undefined : (e) => e.preventDefault()}
+                  onDrop={isConfirmed ? undefined : () => handleDropOnXiSlot(idx)}
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors ${
                     player
                       ? 'border-slate-800 bg-[#0B111E]'
@@ -466,13 +838,19 @@ export function PlayingXIBuilder({
                     </span>
                     {player ? (
                       <div
-                        draggable
-                        onDragStart={() =>
-                          setDragState({ source: 'xi', index: idx, playerId: player.id })
+                        draggable={!isConfirmed}
+                        onDragStart={
+                          isConfirmed
+                            ? undefined
+                            : () => setDragState({ source: 'xi', index: idx, playerId: player.id })
                         }
-                        className="flex min-w-0 cursor-grab items-center gap-2"
+                        className={`flex min-w-0 items-center gap-2 ${
+                          isConfirmed ? '' : 'cursor-grab'
+                        }`}
                       >
-                        <GripVertical className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                        {!isConfirmed && (
+                          <GripVertical className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                        )}
                         <span className="truncate font-semibold text-white">{player.name}</span>
                         <span className="shrink-0 font-mono text-[11px] text-slate-400">
                           {player.role} · {player.isOverseas ? 'OS' : 'IND'}
@@ -481,12 +859,12 @@ export function PlayingXIBuilder({
                       </div>
                     ) : (
                       <span className="text-[11px] text-slate-500">
-                        Drop player here (Slot {idx + 1})
+                        {isConfirmed ? 'Empty slot' : `Drop player here (Slot ${idx + 1})`}
                       </span>
                     )}
                   </div>
 
-                  {player && (
+                  {player && !isConfirmed && (
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
@@ -525,8 +903,8 @@ export function PlayingXIBuilder({
         {/* Bench Pool */}
         <div
           data-testid="bench-dropzone"
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={handleDropOnBench}
+          onDragOver={isConfirmed ? undefined : (e) => e.preventDefault()}
+          onDrop={isConfirmed ? undefined : handleDropOnBench}
           className="lg:col-span-5"
         >
           <h4 className="text-xs font-bold tracking-wide text-slate-300">
@@ -536,16 +914,24 @@ export function PlayingXIBuilder({
             {benchPlayers.map((p) => (
               <div
                 key={p.id}
-                draggable
-                onDragStart={() => setDragState({ source: 'bench', playerId: p.id })}
-                className="flex cursor-grab items-center justify-between gap-2 rounded-md border border-slate-800 bg-[#131C2E] px-2.5 py-2 text-xs"
+                draggable={!isConfirmed}
+                onDragStart={
+                  isConfirmed
+                    ? undefined
+                    : () => setDragState({ source: 'bench', playerId: p.id })
+                }
+                className={`flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-[#131C2E] px-2.5 py-2 text-xs ${
+                  isConfirmed ? '' : 'cursor-grab'
+                }`}
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <GripVertical className="h-3 w-3 shrink-0 text-slate-500" />
+                    {!isConfirmed && (
+                      <GripVertical className="h-3 w-3 shrink-0 text-slate-500" />
+                    )}
                     <span className="truncate font-semibold text-white">{p.name}</span>
                   </div>
-                  <div className="pl-4 text-[11px] text-slate-400">
+                  <div className={`text-[11px] text-slate-400 ${isConfirmed ? '' : 'pl-4'}`}>
                     {p.role} · {p.isOverseas ? p.country : 'IND'}
                     {p.battingPosition ? ` · ${p.battingPosition}` : ''}
                     {p.role === 'BOWL'
@@ -553,30 +939,42 @@ export function PlayingXIBuilder({
                       : ` · SR ${p.strikeRate?.toFixed(0) ?? '—'}`}
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={xiIds.length >= 11}
-                    onClick={() => assignToXi(p.id)}
-                    className="cursor-pointer rounded bg-slate-800 px-2 py-1 text-[11px] font-semibold text-white hover:bg-amber-500 hover:text-slate-950 disabled:opacity-30"
-                  >
-                    +XI
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => assignToImpact(p.id)}
-                    className="cursor-pointer rounded border border-slate-700 px-2 py-1 text-[11px] font-semibold text-amber-300 hover:border-amber-500"
-                  >
-                    +Sub
-                  </button>
-                </div>
+                {!isConfirmed && (
+                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      aria-label={`Add ${p.name} to XI`}
+                      disabled={xiIds.length >= 11}
+                      onClick={() => assignToXi(p.id)}
+                      className="cursor-pointer rounded bg-slate-800 px-1.5 py-1 text-[10px] font-semibold text-white hover:bg-amber-500 hover:text-slate-950 disabled:opacity-30"
+                    >
+                      +XI
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Set ${p.name} as Batting 2nd Impact Sub`}
+                      onClick={() => assignToImpact('bat', p.id)}
+                      className="cursor-pointer rounded border border-amber-500/40 px-1.5 py-1 text-[10px] font-semibold text-amber-300 hover:border-amber-400 hover:bg-amber-500/10"
+                    >
+                      +Bat 2nd
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Set ${p.name} as Bowling 2nd Impact Sub`}
+                      onClick={() => assignToImpact('bowl', p.id)}
+                      className="cursor-pointer rounded border border-sky-500/40 px-1.5 py-1 text-[10px] font-semibold text-sky-300 hover:border-sky-400 hover:bg-sky-500/10"
+                    >
+                      +Bowl 2nd
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
             {benchPlayers.length === 0 && (
               <div className="p-6 text-center text-xs text-slate-500">
                 {roster.length === 0
                   ? 'No players signed in this squad yet.'
-                  : 'All squad players are assigned to XI or Impact Sub.'}
+                  : 'All squad players are assigned to XI or Impact Subs.'}
               </div>
             )}
           </div>

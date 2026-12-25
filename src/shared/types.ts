@@ -156,6 +156,30 @@ export interface RtmState {
   usedRtm: boolean;
 }
 
+export interface ConfirmedLineup {
+  franchiseId: FranchiseId;
+  xiIds: string[];
+  impactBatSecondId: string | null;
+  impactBowlSecondId: string | null;
+  overallScore: number;
+  grade: string;
+  subScores: {
+    battingDepth: number;
+    bowlingVariety: number;
+    pedigree: number;
+    balance: number;
+  };
+  overseasInXi: number;
+  hasKeeper: boolean;
+  bowlingOptionsCount: number;
+  projectedTotal: number;
+  strengths: string[];
+  weaknesses: string[];
+  confirmedByName: string;
+  confirmedAt: number;
+  isCpuAuto?: boolean;
+}
+
 export interface RoomSnapshot {
   roomCode: string;
   roomName: string;
@@ -188,6 +212,7 @@ export interface RoomSnapshot {
   participants: RoomParticipant[];
   feed: BidFeedEvent[];
   trades: TradeProposal[];
+  confirmedLineups: Partial<Record<FranchiseId, ConfirmedLineup>>;
   createdAt: number;
 }
 
@@ -228,6 +253,7 @@ export interface SavedAuctionSession {
   >;
   feed: BidFeedEvent[];
   trades?: TradeProposal[];
+  confirmedLineups?: Partial<Record<FranchiseId, ConfirmedLineup>>;
   // Optional client-side history metadata (backward compatible with v1 JSON files)
   myFranchiseId?: FranchiseId | null;
   myOwnerName?: string;

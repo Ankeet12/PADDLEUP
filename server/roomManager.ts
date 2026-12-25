@@ -10,10 +10,12 @@ import {
 } from '../src/shared/auctionRules.ts';
 import { FRANCHISE_IDS, FRANCHISE_MAP } from '../src/shared/franchises.ts';
 import { buildRetainedPlayersMap, getPoolForMode } from '../src/shared/playerPool.ts';
+import { ratePlayingXI, suggestBestPlayingXI } from '../src/shared/squadRater.ts';
 import type {
   AuctionMode,
   AuctionPlayer,
   BidFeedEvent,
+  ConfirmedLineup,
   FranchiseId,
   FranchiseState,
   HammerResult,
@@ -65,6 +67,7 @@ interface InternalRoom {
   disconnectedAtByClient: Map<string, number>;
   feed: BidFeedEvent[];
   trades: TradeProposal[];
+  confirmedLineups: Partial<Record<FranchiseId, ConfirmedLineup>>;
   cpuAutoFill: boolean;
   createdAt: number;
   lastActivityAtMs: number;
@@ -263,6 +266,7 @@ export class RoomManager {
       franchises,
       participants,
       disconnectedAtByClient: new Map<string, number>(),
+      confirmedLineups: {},
       feed: [
         {
           id: crypto.randomUUID(),
@@ -592,6 +596,7 @@ export class RoomManager {
     room.participants.clear();
     room.disconnectedAtByClient.clear();
     room.trades = [];
+    room.confirmedLineups = {};
     room.cpuAutoFill = true;
     room.nextCpuBidAtMs = null;
     room.nextCpuRtmAtMs = null;
@@ -1008,6 +1013,7 @@ export class RoomManager {
     if (idx >= room.pool.length) {
       room.phase = 'COMPLETED';
       room.timerEndsAtMs = null;
+      this.autoConfirmCpuLineups(room, nowMs);
       this.pushFeed(room, { type: 'system', message: 'All sets complete! Auction concluded.' });
     } else {
       room.currentPlayerIndex = idx;
@@ -1037,7 +1043,10 @@ export class RoomManager {
     nowMs = Date.now()
   ): RoomSnapshot {
     const room = this.requireRoom(roomCode);
-    this.requireHost(room, clientId);
+    const participant = this.requireParticipant(room, clientId);
+    if (participant.isSpectator && room.hostClientId !== clientId) {
+      throw new Error('Only franchise owners or the host can toggle Nominate Next.');
+    }
     if (room.phase === 'LOBBY' || room.phase === 'COMPLETED') {
       throw new Error('Nominate Next can only be toggled during an active auction.');
     }
@@ -1052,9 +1061,10 @@ export class RoomManager {
 
     this.pushFeed(room, {
       type: 'accelerate',
+      ownerName: participant.name,
       message: enabled
-        ? 'Nominate Next is ON! Owners can pick any upcoming or unsold player to bring up next.'
-        : 'Nominate Next turned off — returning to standard set order.',
+        ? `${participant.name} turned Nominate Next ON! Owners can pick any upcoming or unsold player to bring up next.`
+        : `${participant.name} turned Nominate Next off — returning to standard set order.`,
     });
 
     const snapshot = this.toSnapshot(room, nowMs);
@@ -1070,9 +1080,6 @@ export class RoomManager {
   ): RoomSnapshot {
     const room = this.requireRoom(roomCode);
     const participant = this.requireParticipant(room, clientId);
-    if (!room.isAcceleratedRound && room.hostClientId !== clientId) {
-      throw new Error('Turn on Nominate Next first to nominate specific players.');
-    }
     if (participant.isSpectator && room.hostClientId !== clientId) {
       throw new Error('Only franchise owners or the host can nominate players.');
     }
@@ -1332,6 +1339,7 @@ export class RoomManager {
       franchises,
       feed: room.feed.slice(0, 60),
       trades: room.trades.slice(0, 40),
+      confirmedLineups: { ...room.confirmedLineups },
     };
   }
 
@@ -1410,6 +1418,9 @@ export class RoomManager {
     if (Array.isArray(s.trades)) {
       room.trades = [...s.trades.slice(0, 40)];
     }
+    if (s.confirmedLineups && typeof s.confirmedLineups === 'object') {
+      room.confirmedLineups = { ...s.confirmedLineups };
+    }
     this.pushFeed(room, {
       type: 'system',
       message: `${cleanName} resumed saved session (${room.soldIds.length} sold · Set ${
@@ -1421,7 +1432,7 @@ export class RoomManager {
     return { clientId, snapshot: this.toSnapshot(room) };
   }
 
-  public endAuction(roomCode: string, clientId: string): RoomSnapshot {
+  public endAuction(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot {
     const room = this.requireRoom(roomCode);
     this.requireHost(room, clientId);
     room.phase = 'COMPLETED';
@@ -1429,11 +1440,171 @@ export class RoomManager {
     room.hammerEndsAtMs = null;
     room.rtmState = null;
     room.nextCpuRtmAtMs = null;
+    this.autoConfirmCpuLineups(room, nowMs);
     this.pushFeed(room, { type: 'system', message: 'Auction concluded by host.' });
-    const snapshot = this.toSnapshot(room);
+    const snapshot = this.toSnapshot(room, nowMs);
     this.onBroadcast?.(room.roomCode, snapshot);
     this.onPublicListChange?.();
     return snapshot;
+  }
+
+  public confirmPlayingXI(
+    roomCode: string,
+    clientId: string,
+    payload: {
+      franchiseId: FranchiseId;
+      xiIds: string[];
+      impactBatSecondId: string | null;
+      impactBowlSecondId: string | null;
+    },
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    if (room.phase !== 'COMPLETED') {
+      throw new Error('Playing XI confirmation opens once the auction ends.');
+    }
+    const franchise = room.franchises[payload.franchiseId];
+    if (!franchise) {
+      throw new Error('Franchise not found.');
+    }
+    if (participant.isSpectator || participant.franchiseId !== payload.franchiseId) {
+      throw new Error('Only this franchise owner can confirm its Playing XI.');
+    }
+    if (room.confirmedLineups[payload.franchiseId]) {
+      throw new Error('This franchise lineup is already confirmed and locked.');
+    }
+
+    const roster = this.getFranchiseRoster(room, payload.franchiseId);
+    if (roster.length === 0) {
+      throw new Error('Cannot confirm an empty squad.');
+    }
+    const rosterById = new Map(roster.map((p) => [p.id, p]));
+
+    const seen = new Set<string>();
+    const xiIds: string[] = [];
+    for (const id of payload.xiIds ?? []) {
+      if (!rosterById.has(id)) {
+        throw new Error('Every selected player must belong to this franchise squad.');
+      }
+      if (seen.has(id)) {
+        throw new Error('Duplicate player in Starting XI.');
+      }
+      seen.add(id);
+      xiIds.push(id);
+    }
+
+    const requiredXi = Math.min(11, roster.length);
+    if (xiIds.length > 11 || xiIds.length < requiredXi) {
+      throw new Error(`Starting XI must have ${requiredXi} player(s).`);
+    }
+
+    const batId = payload.impactBatSecondId ?? null;
+    const bowlId = payload.impactBowlSecondId ?? null;
+    if (batId) {
+      if (!rosterById.has(batId)) {
+        throw new Error('Batting-2nd Impact Sub must belong to this franchise squad.');
+      }
+      if (seen.has(batId)) {
+        throw new Error('Batting-2nd Impact Sub cannot already be in the Starting XI.');
+      }
+    }
+    if (bowlId) {
+      if (!rosterById.has(bowlId)) {
+        throw new Error('Bowling-2nd Impact Sub must belong to this franchise squad.');
+      }
+      if (seen.has(bowlId)) {
+        throw new Error('Bowling-2nd Impact Sub cannot already be in the Starting XI.');
+      }
+      if (batId && bowlId === batId) {
+        throw new Error('Both Impact Sub slots must be distinct players.');
+      }
+    }
+
+    const xiPlayers = xiIds.map((id) => rosterById.get(id)!);
+    const impactBat = batId ? rosterById.get(batId)! : null;
+    const impactBowl = bowlId ? rosterById.get(bowlId)! : null;
+    const report = ratePlayingXI(xiPlayers, impactBat, impactBowl);
+
+    room.confirmedLineups[payload.franchiseId] = {
+      franchiseId: payload.franchiseId,
+      xiIds,
+      impactBatSecondId: batId,
+      impactBowlSecondId: bowlId,
+      overallScore: report.overallScore,
+      grade: report.grade,
+      subScores: report.subScores,
+      overseasInXi: report.overseasInXi,
+      hasKeeper: report.hasKeeper,
+      bowlingOptionsCount: report.bowlingOptionsCount,
+      projectedTotal: report.projectedTotal,
+      strengths: report.strengths,
+      weaknesses: report.weaknesses,
+      confirmedByName: participant.name,
+      confirmedAt: nowMs,
+      isCpuAuto: false,
+    };
+
+    this.pushFeed(room, {
+      type: 'system',
+      franchiseId: payload.franchiseId,
+      ownerName: participant.name,
+      message: `${participant.name} locked ${payload.franchiseId}'s Best XI + Impact (${report.overallScore.toFixed(1)}/10 · ${report.grade})!`,
+    });
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
+  private getFranchiseRoster(room: InternalRoom, franchiseId: FranchiseId): AuctionPlayer[] {
+    const f = room.franchises[franchiseId];
+    const bought = f.boughtPlayers
+      .map((r) => room.playerById.get(r.playerId))
+      .filter((p): p is AuctionPlayer => Boolean(p));
+    return [...f.retainedPlayers, ...bought];
+  }
+
+  private autoConfirmCpuLineups(room: InternalRoom, nowMs: number): void {
+    for (const fid of FRANCHISE_IDS) {
+      if (room.confirmedLineups[fid]) continue;
+      const franchise = room.franchises[fid];
+      if (!franchise.isCpu || franchise.ownerClientId) continue;
+      const roster = this.getFranchiseRoster(room, fid);
+      if (roster.length === 0) continue;
+
+      const suggested = suggestBestPlayingXI(roster, 4);
+      const rosterById = new Map(roster.map((p) => [p.id, p]));
+      const xiPlayers = suggested.xiIds
+        .map((id) => rosterById.get(id))
+        .filter((p): p is AuctionPlayer => Boolean(p));
+      const batSub = suggested.impactBatSecondId
+        ? rosterById.get(suggested.impactBatSecondId) ?? null
+        : null;
+      const bowlSub = suggested.impactBowlSecondId
+        ? rosterById.get(suggested.impactBowlSecondId) ?? null
+        : null;
+      const report = ratePlayingXI(xiPlayers, batSub, bowlSub);
+
+      room.confirmedLineups[fid] = {
+        franchiseId: fid,
+        xiIds: suggested.xiIds,
+        impactBatSecondId: suggested.impactBatSecondId,
+        impactBowlSecondId: suggested.impactBowlSecondId,
+        overallScore: report.overallScore,
+        grade: report.grade,
+        subScores: report.subScores,
+        overseasInXi: report.overseasInXi,
+        hasKeeper: report.hasKeeper,
+        bowlingOptionsCount: report.bowlingOptionsCount,
+        projectedTotal: report.projectedTotal,
+        strengths: report.strengths,
+        weaknesses: report.weaknesses,
+        confirmedByName: `${fid} CPU`,
+        confirmedAt: nowMs,
+        isCpuAuto: true,
+      };
+    }
   }
 
   public addChatMessage(roomCode: string, clientId: string, text: string): RoomSnapshot {
@@ -2100,6 +2271,7 @@ export class RoomManager {
     if (!player) {
       room.phase = 'COMPLETED';
       room.timerEndsAtMs = null;
+      this.autoConfirmCpuLineups(room, nowMs);
       return;
     }
 
@@ -2265,6 +2437,7 @@ export class RoomManager {
       room.phase = 'COMPLETED';
       room.hammerEndsAtMs = null;
       room.timerEndsAtMs = null;
+      this.autoConfirmCpuLineups(room, nowMs);
       this.pushFeed(room, {
         type: 'system',
         message: 'Auction complete! All players have gone under the hammer.',
@@ -2367,6 +2540,7 @@ export class RoomManager {
       participants: Array.from(room.participants.values()).map((p) => ({ ...p })),
       feed: room.feed.slice(0, 60),
       trades: room.trades.slice(0, 40),
+      confirmedLineups: { ...room.confirmedLineups },
       createdAt: room.createdAt,
     };
   }

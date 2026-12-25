@@ -24,6 +24,7 @@ import {
   type HistoryStatusFilter,
 } from '../utils/gameHistory';
 import { FilteredChatText } from './FilteredChatText';
+import { FinalLeaderboard } from './FinalLeaderboard';
 import { FranchiseCrest } from './FranchiseCrest';
 import { PlayingXIBuilder } from './PlayingXIBuilder';
 
@@ -851,6 +852,36 @@ export function PreviousGamesModal({
 
               {detailTab === 'xi' && reconstructed && (
                 <div className="space-y-4">
+                  {activeSession.confirmedLineups &&
+                    Object.keys(activeSession.confirmedLineups).length > 0 && (
+                      <FinalLeaderboard
+                        confirmedLineups={activeSession.confirmedLineups}
+                        teams={
+                          Object.fromEntries(
+                            FRANCHISES.map((f) => [
+                              f.id,
+                              {
+                                franchiseId: f.id,
+                                ownerName: activeSession.franchises[f.id]?.ownerLabel ?? null,
+                                isCpu: Boolean(activeSession.franchises[f.id]?.isCpu),
+                                isMe: activeSession.myFranchiseId === f.id,
+                              },
+                            ])
+                          ) as Record<
+                            FranchiseId,
+                            {
+                              franchiseId: FranchiseId;
+                              ownerName: string | null;
+                              isCpu: boolean;
+                              isMe: boolean;
+                            }
+                          >
+                        }
+                        playerById={reconstructed.playerById}
+                        selectedFranchiseId={selectedFranchiseId}
+                        onSelectFranchise={(fid) => setSelectedFranchiseId(fid)}
+                      />
+                    )}
                   <div className="grid grid-cols-5 gap-1.5 sm:grid-cols-10">
                     {FRANCHISES.map((f) => (
                       <button
@@ -871,6 +902,7 @@ export function PreviousGamesModal({
                     franchiseId={selectedFranchiseId}
                     roster={activeRoster}
                     storageKey={`room:${activeSession.sourceRoomCode}`}
+                    remoteConfirmed={activeSession.confirmedLineups?.[selectedFranchiseId] ?? null}
                   />
                 </div>
               )}
