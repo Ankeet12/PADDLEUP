@@ -200,6 +200,7 @@ export function useAuctionSocket() {
               sourceType: 'manual',
               myFranchiseId: me?.franchiseId ?? msg.session.myFranchiseId ?? null,
               myOwnerName: me?.name ?? msg.session.myOwnerName,
+              myClientId: me?.clientId ?? msg.session.myClientId,
               totalPoolCount: currentRoom?.totalPoolCount ?? msg.session.totalPoolCount,
               totalSets: currentRoom?.totalSets ?? msg.session.totalSets,
               currentSetNumber:
@@ -365,6 +366,7 @@ export function useAuctionSocket() {
   );
 
   const startAuction = useCallback(() => send({ type: 'room:start' }), [send]);
+  const restartRoom = useCallback(() => send({ type: 'room:restart' }), [send]);
   const exportSession = useCallback(() => send({ type: 'room:export' }), [send]);
   const clearSavedNotice = useCallback(() => setLastSavedSession(null), []);
   const placeBid = useCallback(
@@ -383,6 +385,10 @@ export function useAuctionSocket() {
   );
   const nominatePlayer = useCallback(
     (playerId: string) => send({ type: 'auction:nominate', playerId }),
+    [send]
+  );
+  const rebidPlayer = useCallback(
+    (playerId: string) => send({ type: 'auction:rebid', playerId }),
     [send]
   );
   const pauseAuction = useCallback(() => send({ type: 'auction:pause' }), [send]);
@@ -450,12 +456,14 @@ export function useAuctionSocket() {
     setTimerSeconds,
     updateRoomRules,
     startAuction,
+    restartRoom,
     exportSession,
     placeBid,
     passPlayer,
     respondRtm,
     toggleAcceleratedRound,
     nominatePlayer,
+    rebidPlayer,
     pauseAuction,
     resumeAuction,
     settleNow,

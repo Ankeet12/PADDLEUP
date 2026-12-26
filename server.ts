@@ -180,12 +180,14 @@ type ClientIncomingMessage =
       bidTimerSeconds?: number;
     }
   | { type: 'room:start' }
+  | { type: 'room:restart' }
   | { type: 'room:export' }
   | { type: 'auction:bid'; customAmountCr?: number }
   | { type: 'auction:pass' }
   | { type: 'auction:rtm'; action: RtmAction; raiseAmountCr?: number }
   | { type: 'auction:accelerate'; enabled: boolean }
   | { type: 'auction:nominate'; playerId: string }
+  | { type: 'auction:rebid'; playerId: string }
   | { type: 'auction:pause' }
   | { type: 'auction:resume' }
   | { type: 'auction:settle' }
@@ -446,11 +448,21 @@ async function startServer() {
             break;
           }
           case 'room:resume_session': {
-            const { clientId, snapshot } = roomManager.resumeSavedSession({
+            const { clientId, snapshot } = roomManager.rejoinOrResumeSavedSession({
               hostName: msg.hostName,
               franchiseId: msg.franchiseId,
               session: msg.session,
             });
+            for (const [otherWs, otherMeta] of socketMetas.entries()) {
+              if (
+                otherWs !== ws &&
+                otherMeta.roomCode === snapshot.roomCode &&
+                otherMeta.clientId === clientId
+              ) {
+                otherMeta.roomCode = null;
+                otherMeta.clientId = null;
+              }
+            }
             meta.roomCode = snapshot.roomCode;
             meta.clientId = clientId;
             ws.send(JSON.stringify({ type: 'room:joined', clientId, snapshot }));
@@ -463,6 +475,16 @@ async function startServer() {
               franchiseId: msg.franchiseId,
               asSpectator: msg.asSpectator,
             });
+            for (const [otherWs, otherMeta] of socketMetas.entries()) {
+              if (
+                otherWs !== ws &&
+                otherMeta.roomCode === snapshot.roomCode &&
+                otherMeta.clientId === clientId
+              ) {
+                otherMeta.roomCode = null;
+                otherMeta.clientId = null;
+              }
+            }
             meta.roomCode = snapshot.roomCode;
             meta.clientId = clientId;
             ws.send(JSON.stringify({ type: 'room:joined', clientId, snapshot }));
@@ -476,6 +498,16 @@ async function startServer() {
               { onlyIfOffline: Boolean(msg.onlyIfOffline) }
             );
             if (snapshot) {
+              for (const [otherWs, otherMeta] of socketMetas.entries()) {
+                if (
+                  otherWs !== ws &&
+                  otherMeta.roomCode === snapshot.roomCode &&
+                  otherMeta.clientId === msg.clientId
+                ) {
+                  otherMeta.roomCode = null;
+                  otherMeta.clientId = null;
+                }
+              }
               meta.roomCode = snapshot.roomCode;
               meta.clientId = msg.clientId;
               ws.send(
@@ -535,6 +567,8 @@ async function startServer() {
               });
             } else if (msg.type === 'room:start') {
               roomManager.startAuction(roomCode, clientId);
+            } else if (msg.type === 'room:restart') {
+              roomManager.restartRoom(roomCode, clientId);
             } else if (msg.type === 'room:export') {
               const session = roomManager.exportRoomSession(roomCode, clientId);
               ws.send(JSON.stringify({ type: 'room:exported', session }));
@@ -548,6 +582,8 @@ async function startServer() {
               roomManager.toggleAcceleratedRound(roomCode, clientId, msg.enabled);
             } else if (msg.type === 'auction:nominate') {
               roomManager.nominatePlayer(roomCode, clientId, msg.playerId);
+            } else if (msg.type === 'auction:rebid') {
+              roomManager.rebidPlayer(roomCode, clientId, msg.playerId);
             } else if (msg.type === 'auction:pause') {
               roomManager.pauseAuction(roomCode, clientId);
             } else if (msg.type === 'auction:resume') {

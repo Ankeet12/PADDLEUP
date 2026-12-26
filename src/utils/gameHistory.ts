@@ -129,6 +129,7 @@ export function snapshotToSavedSession(
     confirmedLineups: { ...(room.confirmedLineups ?? {}) },
     myFranchiseId: me?.franchiseId ?? null,
     myOwnerName: me?.name,
+    myClientId: me?.clientId,
     sourceType,
     totalPoolCount: room.totalPoolCount,
     totalSets: room.totalSets,

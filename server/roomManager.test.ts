@@ -911,3 +911,226 @@ test('Mid-game join auto-assigns an open CPU team if chosen team is taken, and o
   assert.ok(restored);
   assert.equal(restored.participants.find((p) => p.clientId === vikramId)?.isConnected, true);
 });
+
+test('rejoinOrResumeSavedSession reclaims exact live seat even when all 10 seats are full or old socket is still connected', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'Host',
+    roomName: "keet's Legends + Mega Room",
+    mode: 'mega_legends',
+    visibility: 'private',
+    franchiseId: 'MI',
+  });
+
+  // Fill remaining 9 seats with real human players (including keet on CSK)
+  const remainingTeams = ['CSK', 'RCB', 'KKR', 'DC', 'PBKS', 'RR', 'SRH', 'GT', 'LSG'] as const;
+  let keetId = '';
+  for (const fid of remainingTeams) {
+    const joined = manager.joinRoom({
+      roomCode: created.roomCode,
+      name: fid === 'CSK' ? 'keet' : `Owner_${fid}`,
+      franchiseId: fid,
+    });
+    if (fid === 'CSK') keetId = joined.clientId;
+  }
+
+  manager.startAuction(created.roomCode, hostId, 1000);
+  const exported = manager.exportRoomSession(created.roomCode, hostId, 2000);
+  const keetSavedSession = {
+    ...exported,
+    myFranchiseId: 'CSK' as const,
+    myOwnerName: 'keet',
+    myClientId: keetId,
+    sourceType: 'auto' as const,
+  };
+
+  // 1. Even if keet's old zombie socket is STILL marked isConnected=true inside a 10/10 full room,
+  // clicking Resume reclaims keet's EXACT live seat (not "team is filled" or a clone room!)
+  const viaClientId = manager.rejoinOrResumeSavedSession({
+    hostName: 'Auction Host',
+    franchiseId: 'MI',
+    session: keetSavedSession,
+  });
+  assert.equal(viaClientId.rejoinedLive, true);
+  assert.equal(viaClientId.snapshot.roomCode, created.roomCode);
+  assert.equal(viaClientId.clientId, keetId);
+  assert.equal(viaClientId.snapshot.franchises.CSK.ownerClientId, keetId);
+
+  // 2. Older saved session WITHOUT myClientId still matches exact franchise + owner name in a 10/10 full room
+  const viaNameAndTeam = manager.rejoinOrResumeSavedSession({
+    hostName: 'Auction Host',
+    franchiseId: 'MI',
+    session: { ...keetSavedSession, myClientId: undefined },
+  });
+  assert.equal(viaNameAndTeam.rejoinedLive, true);
+  assert.equal(viaNameAndTeam.snapshot.roomCode, created.roomCode);
+  assert.equal(viaNameAndTeam.clientId, keetId);
+
+  // 3. After accidental Leave Room (seat handed back to CPU), clicking Resume rejoins live room & reclaims CSK
+  manager.leaveRoom(created.roomCode, keetId, 3000);
+  assert.equal(manager.getSnapshot(created.roomCode)?.franchises.CSK.ownerClientId, null);
+  const afterLeave = manager.rejoinOrResumeSavedSession({
+    hostName: 'Auction Host',
+    franchiseId: 'MI',
+    session: keetSavedSession,
+  });
+  assert.equal(afterLeave.rejoinedLive, true);
+  assert.equal(afterLeave.snapshot.roomCode, created.roomCode);
+  assert.equal(afterLeave.snapshot.franchises.CSK.ownerName, 'keet');
+  assert.equal(afterLeave.snapshot.franchises.CSK.ownerClientId, afterLeave.clientId);
+
+  // 4. Imported JSON always opens a fresh standalone room even when sourceRoomCode is live
+  const importedResume = manager.rejoinOrResumeSavedSession({
+    hostName: 'keet',
+    franchiseId: 'CSK',
+    session: { ...keetSavedSession, sourceType: 'imported' },
+  });
+  assert.equal(importedResume.rejoinedLive, false);
+  assert.notEqual(importedResume.snapshot.roomCode, created.roomCode);
+  assert.equal(importedResume.snapshot.franchises.CSK.ownerName, 'keet');
+
+  // 5. If original live room is gone (server restarted), clones cleanly preserving owner name & team
+  const deadRoomResume = manager.rejoinOrResumeSavedSession({
+    hostName: 'Auction Host',
+    franchiseId: 'MI',
+    session: { ...keetSavedSession, sourceRoomCode: 'DEAD99' },
+  });
+  assert.equal(deadRoomResume.rejoinedLive, false);
+  assert.equal(deadRoomResume.snapshot.franchises.CSK.ownerName, 'keet');
+});
+
+test('restartRoom is host-only and resets squads/purses/bids to LOBBY while keeping everyone seated in the same room', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'Host',
+    roomName: 'Rematch Table',
+    mode: 'mega',
+    visibility: 'private',
+    franchiseId: 'MI',
+    totalPurseCr: 150,
+    rtmCardsPerTeam: 0,
+    bidTimerSeconds: 10,
+  });
+  const { clientId: guestId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Arjun',
+    franchiseId: 'CSK',
+  });
+  manager.setCpuAutoFill(created.roomCode, hostId, false);
+  manager.startAuction(created.roomCode, hostId, 1000);
+
+  // Sell player #1 to CSK
+  const live = manager.getSnapshot(created.roomCode)!;
+  const p1 = live.currentPlayer!;
+  manager.placeBid(created.roomCode, guestId, 5.0, 2000);
+  manager.settleNow(created.roomCode, hostId, 2500);
+  manager.tick(5000);
+
+  const afterSale = manager.getSnapshot(created.roomCode)!;
+  assert.equal(afterSale.soldIds.includes(p1.id), true);
+  assert.equal(afterSale.franchises.CSK.boughtPlayers.length, 1);
+  assert.equal(afterSale.franchises.CSK.purseRemainingCr, 145);
+
+  // Non-host cannot restart room
+  assert.throws(() => manager.restartRoom(created.roomCode, guestId, 6000), /host/i);
+
+  // Host restarts room -> same roomCode, same owners, clean LOBBY state
+  const restarted = manager.restartRoom(created.roomCode, hostId, 6500);
+  assert.equal(restarted.roomCode, created.roomCode);
+  assert.equal(restarted.phase, 'LOBBY');
+  assert.equal(restarted.totalPurseCr, 150);
+  assert.equal(restarted.soldIds.length, 0);
+  assert.equal(restarted.unsoldIds.length, 0);
+  assert.equal(restarted.currentPlayerIndex, 0);
+  assert.equal(restarted.currentBidCr, null);
+  assert.equal(restarted.franchises.MI.ownerClientId, hostId);
+  assert.equal(restarted.franchises.CSK.ownerClientId, guestId);
+  assert.equal(restarted.franchises.CSK.boughtPlayers.length, 0);
+  assert.equal(restarted.franchises.CSK.purseRemainingCr, 150);
+  assert.equal(restarted.participants.length, 2);
+});
+
+test('rebidPlayer is host-only, refunds sold purse + RTM card, cancels pending trades, queues interrupted player, and supports unsold rebids', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'MIHost',
+    mode: 'mega',
+    visibility: 'private',
+    franchiseId: 'MI',
+    rtmCardsPerTeam: 2,
+  });
+  const { clientId: cskId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'CSKOwner',
+    franchiseId: 'CSK',
+  });
+  manager.setCpuAutoFill(created.roomCode, hostId, false);
+  manager.startAuction(created.roomCode, hostId, 1000);
+
+  // Find a former MI player for RTM sale + refund verification
+  let now = 2000;
+  let snap = manager.getSnapshot(created.roomCode)!;
+  let guard = 0;
+  while (snap.phase === 'LIVE' && snap.currentPlayer?.formerFranchiseId !== 'MI' && guard < 40) {
+    manager.settleNow(created.roomCode, hostId, now);
+    manager.tick(now + 2500);
+    snap = manager.getSnapshot(created.roomCode)!;
+    now += 4000;
+    guard++;
+  }
+  const rtmPlayer = snap.currentPlayer!;
+  assert.equal(rtmPlayer.formerFranchiseId, 'MI');
+
+  // CSK bids 6 Cr -> MI matches via RTM -> MI buys for 6 Cr and loses 1 RTM card
+  manager.placeBid(created.roomCode, cskId, 6.0, now);
+  manager.settleNow(created.roomCode, hostId, now + 500);
+  manager.respondRtm(created.roomCode, hostId, 'USE_RTM', undefined, now + 800);
+  manager.respondRtm(created.roomCode, cskId, 'KEEP_BID', undefined, now + 1100);
+  manager.tick(now + 3600);
+
+  const afterRtmSale = manager.getSnapshot(created.roomCode)!;
+  const interruptedPlayer = afterRtmSale.currentPlayer!;
+  assert.notEqual(interruptedPlayer.id, rtmPlayer.id);
+  assert.equal(afterRtmSale.franchises.MI.purseRemainingCr, 114);
+  assert.equal(afterRtmSale.franchises.MI.rtmCardsRemaining, 1);
+  assert.equal(afterRtmSale.soldIds.includes(rtmPlayer.id), true);
+
+  // Create a pending trade from CSK requesting rtmPlayer from MI
+  manager.proposeTrade(created.roomCode, cskId, {
+    toFranchiseId: 'MI',
+    offeredPlayerIds: [],
+    requestedPlayerIds: [rtmPlayer.id],
+    cashAdjustmentCr: 5.0,
+  }, now + 4000);
+
+  // Non-host cannot rebid
+  assert.throws(
+    () => manager.rebidPlayer(created.roomCode, cskId, rtmPlayer.id, now + 4100),
+    /host/i
+  );
+
+  // Host triggers rebid -> MI refunded 6 Cr + 1 RTM card, pending trade cancelled, interrupted player queued next
+  const afterRebid = manager.rebidPlayer(created.roomCode, hostId, rtmPlayer.id, now + 4200);
+  assert.equal(afterRebid.phase, 'LIVE');
+  assert.equal(afterRebid.currentPlayer?.id, rtmPlayer.id);
+  assert.equal(afterRebid.currentBidCr, null);
+  assert.equal(afterRebid.soldIds.includes(rtmPlayer.id), false);
+  assert.equal(afterRebid.franchises.MI.boughtPlayers.length, 0);
+  assert.equal(afterRebid.franchises.MI.purseRemainingCr, 120);
+  assert.equal(afterRebid.franchises.MI.rtmCardsRemaining, 2);
+  assert.equal(afterRebid.trades[0].status, 'CANCELLED');
+  assert.equal(afterRebid.acceleratedQueue[0], interruptedPlayer.id);
+
+  // End auction and confirm rebid reopens COMPLETED room and clears confirmed lineups
+  manager.settleNow(created.roomCode, hostId, now + 5000);
+  manager.tick(now + 7500);
+  const completed = manager.endAuction(created.roomCode, hostId, now + 8000);
+  assert.equal(completed.phase, 'COMPLETED');
+  assert.equal(completed.unsoldIds.includes(rtmPlayer.id), true);
+
+  const reopened = manager.rebidPlayer(created.roomCode, hostId, rtmPlayer.id, now + 8500);
+  assert.equal(reopened.phase, 'LIVE');
+  assert.equal(reopened.currentPlayer?.id, rtmPlayer.id);
+  assert.equal(reopened.unsoldIds.includes(rtmPlayer.id), false);
+  assert.equal(Object.keys(reopened.confirmedLineups).length, 0);
+});

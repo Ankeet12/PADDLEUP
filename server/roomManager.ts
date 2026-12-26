@@ -1118,6 +1118,196 @@ export class RoomManager {
     return snapshot;
   }
 
+  public restartRoom(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    const host = room.participants.get(clientId);
+
+    const rules = {
+      totalPurseCr: room.totalPurseCr,
+      maxSquad: room.maxSquad,
+      maxOverseas: room.maxOverseas,
+      rtmCardsPerTeam: room.rtmCardsPerTeam,
+    };
+
+    const freshFranchises = this.buildInitialFranchises(room.mode, rules);
+    const freshPlayerById = new Map<string, AuctionPlayer>(room.pool.map((p) => [p.id, p]));
+    for (const fid of FRANCHISE_IDS) {
+      const target = freshFranchises[fid];
+      for (const r of target.retainedPlayers) {
+        freshPlayerById.set(r.id, r);
+      }
+      const prev = room.franchises[fid];
+      if (prev.ownerClientId && room.participants.has(prev.ownerClientId)) {
+        const owner = room.participants.get(prev.ownerClientId)!;
+        target.ownerClientId = owner.clientId;
+        target.ownerName = owner.name;
+        target.isCpu = false;
+      } else if (room.cpuAutoFill) {
+        target.isCpu = true;
+        target.ownerName = `${fid} CPU Rival`;
+      } else {
+        target.isCpu = false;
+        target.ownerName = null;
+      }
+    }
+
+    room.phase = 'LOBBY';
+    room.playerById = freshPlayerById;
+    room.franchises = freshFranchises;
+    room.currentPlayerIndex = 0;
+    room.currentBidCr = null;
+    room.highestBidderFranchiseId = null;
+    room.passedFranchiseIds.clear();
+    room.rtmState = null;
+    room.lastHammerResult = null;
+    room.isAcceleratedRound = false;
+    room.acceleratedQueue = [];
+    room.soldIds = [];
+    room.unsoldIds = [];
+    room.trades = [];
+    room.confirmedLineups = {};
+    room.timerEndsAtMs = null;
+    room.pausedRemainingMs = null;
+    room.nextCpuBidAtMs = null;
+    room.nextCpuRtmAtMs = null;
+    room.nextCpuTradeAtMs = null;
+    room.hammerEndsAtMs = null;
+    room.lastActivityAtMs = nowMs;
+    room.feed = [
+      {
+        id: crypto.randomUUID(),
+        type: 'system',
+        message: `${host?.name ?? 'Host'} restarted the auction in Room ${room.roomCode}. All squads, purses, and bids were reset while keeping everyone's team seats.`,
+        timestamp: nowMs,
+      },
+    ];
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    this.onPublicListChange?.();
+    return snapshot;
+  }
+
+  public rebidPlayer(
+    roomCode: string,
+    clientId: string,
+    playerId: string,
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, clientId);
+    if (room.phase === 'LOBBY') {
+      throw new Error('Cannot rebid a player before the auction starts.');
+    }
+
+    const poolIdx = room.pool.findIndex((p) => p.id === playerId);
+    if (poolIdx < 0) {
+      throw new Error('Only players from the auction pool can be put up for rebid.');
+    }
+    const target = room.pool[poolIdx];
+
+    const isSold = room.soldIds.includes(playerId);
+    const isUnsold = room.unsoldIds.includes(playerId);
+    if (!isSold && !isUnsold) {
+      throw new Error(`${target.name} has not been sold or passed unsold yet.`);
+    }
+
+    // Preserve any active unsettled player so they come right back after this rebid
+    const prevCurrent = room.pool[room.currentPlayerIndex];
+    if (
+      prevCurrent &&
+      prevCurrent.id !== playerId &&
+      (room.phase === 'LIVE' || room.phase === 'PAUSED' || room.phase === 'RTM_DECISION') &&
+      !room.soldIds.includes(prevCurrent.id) &&
+      !room.unsoldIds.includes(prevCurrent.id)
+    ) {
+      room.acceleratedQueue = [
+        prevCurrent.id,
+        ...room.acceleratedQueue.filter((id) => id !== prevCurrent.id),
+      ];
+    }
+
+    // Remove from accelerated queue if already queued
+    room.acceleratedQueue = room.acceleratedQueue.filter((id) => id !== playerId);
+
+    // Refund sold purchase (locate current owner in case player was traded after purchase)
+    let refundMessage = '';
+    if (isSold) {
+      for (const fid of FRANCHISE_IDS) {
+        const franchise = room.franchises[fid];
+        const bIdx = franchise.boughtPlayers.findIndex((rec) => rec.playerId === playerId);
+        if (bIdx >= 0) {
+          const [removed] = franchise.boughtPlayers.splice(bIdx, 1);
+          franchise.purseRemainingCr = roundCr(franchise.purseRemainingCr + removed.priceCr);
+          if (removed.rtmUsed && franchise.rtmCardsRemaining < room.rtmCardsPerTeam) {
+            franchise.rtmCardsRemaining += 1;
+          }
+          refundMessage = ` (refunded ${formatCr(removed.priceCr)} to ${FRANCHISE_MAP[fid].shortName}${
+            removed.rtmUsed ? ' + 1 RTM card' : ''
+          })`;
+          break;
+        }
+      }
+      // Cancel any pending trades referencing the rebid player
+      for (const trade of room.trades) {
+        if (trade.status !== 'PENDING') continue;
+        if (
+          trade.offeredPlayerIds.includes(playerId) ||
+          trade.requestedPlayerIds.includes(playerId)
+        ) {
+          trade.status = 'CANCELLED';
+          trade.updatedAt = nowMs;
+          trade.comments.push({
+            id: crypto.randomUUID(),
+            franchiseId: null,
+            authorName: 'System',
+            message: `Auto-cancelled because ${target.name} was put back up for rebid by host.`,
+            timestamp: nowMs,
+          });
+        }
+      }
+    }
+
+    room.soldIds = room.soldIds.filter((id) => id !== playerId);
+    room.unsoldIds = room.unsoldIds.filter((id) => id !== playerId);
+
+    // Reopening from COMPLETED invalidates confirmed lineups so final ratings stay accurate
+    if (room.phase === 'COMPLETED') {
+      room.confirmedLineups = {};
+    }
+
+    const effectiveTimerSec = room.isAcceleratedRound
+      ? Math.min(room.bidTimerSeconds, 8)
+      : room.bidTimerSeconds;
+
+    room.currentPlayerIndex = poolIdx;
+    room.currentBidCr = null;
+    room.highestBidderFranchiseId = null;
+    room.passedFranchiseIds.clear();
+    room.rtmState = null;
+    room.lastHammerResult = null;
+    room.hammerEndsAtMs = null;
+    room.pausedRemainingMs = null;
+    room.phase = 'LIVE';
+    room.timerEndsAtMs = nowMs + effectiveTimerSec * 1000;
+    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1400 : null;
+    room.nextCpuRtmAtMs = null;
+    room.lastActivityAtMs = nowMs;
+
+    this.pushFeed(room, {
+      type: 'system',
+      playerId: target.id,
+      playerName: target.name,
+      message: `REBID: Host put ${target.name} back on the block${refundMessage}.`,
+    });
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    this.onPublicListChange?.();
+    return snapshot;
+  }
+
   public respondRtm(
     roomCode: string,
     clientId: string,
@@ -1431,6 +1621,98 @@ export class RoomManager {
 
     this.onPublicListChange?.();
     return { clientId, snapshot: this.toSnapshot(room) };
+  }
+
+  public rejoinOrResumeSavedSession(
+    params: {
+      hostName: string;
+      franchiseId: FranchiseId | null;
+      session: SavedAuctionSession;
+    },
+    nowMs = Date.now()
+  ): { clientId: string; snapshot: RoomSnapshot; rejoinedLive: boolean } {
+    const s = params.session;
+    if (!s || s.version !== 1 || !MODE_CONFIG[s.mode]) {
+      throw new Error('Invalid or unsupported saved auction session file.');
+    }
+
+    const effectiveName = (
+      s.myOwnerName?.trim() ||
+      params.hostName.trim() ||
+      'Auction Host'
+    ).slice(0, 24);
+    const preferredFranchise = s.myFranchiseId ?? params.franchiseId ?? null;
+
+    // Imported JSON files always open as a fresh standalone room rather than hijacking a live room
+    if (s.sourceType !== 'imported' && typeof s.sourceRoomCode === 'string') {
+      const code = s.sourceRoomCode.trim().toUpperCase();
+      const liveRoom = this.rooms.get(code);
+      if (liveRoom) {
+        const reclaimParticipant = (existing: RoomParticipant): { clientId: string; snapshot: RoomSnapshot; rejoinedLive: boolean } => {
+          existing.isConnected = true;
+          liveRoom.disconnectedAtByClient.delete(existing.clientId);
+          liveRoom.lastActivityAtMs = nowMs;
+          const hasActiveHost =
+            liveRoom.hostClientId && liveRoom.participants.get(liveRoom.hostClientId)?.isConnected;
+          if (!hasActiveHost && !existing.isSpectator) {
+            for (const p of liveRoom.participants.values()) p.isHost = false;
+            existing.isHost = true;
+            liveRoom.hostClientId = existing.clientId;
+          }
+          const seatLabel = existing.franchiseId
+            ? FRANCHISE_MAP[existing.franchiseId].shortName
+            : 'Spectator';
+          this.pushFeed(liveRoom, {
+            type: 'system',
+            franchiseId: existing.franchiseId ?? undefined,
+            message: `${existing.name} resumed their ${seatLabel} seat.`,
+          });
+          const snapshot = this.toSnapshot(liveRoom, nowMs);
+          this.onBroadcast?.(liveRoom.roomCode, snapshot);
+          this.onPublicListChange?.();
+          return { clientId: existing.clientId, snapshot, rejoinedLive: true };
+        };
+
+        // 1. Exact clientId match (reclaims even if old zombie WebSocket hasn't timed out yet)
+        if (s.myClientId) {
+          const byClientId = liveRoom.participants.get(s.myClientId);
+          if (byClientId) {
+            return reclaimParticipant(byClientId);
+          }
+        }
+
+        // 2. Exact franchise + owner name match (backward compatible for saves before myClientId)
+        if (preferredFranchise) {
+          const seat = liveRoom.franchises[preferredFranchise];
+          if (seat?.ownerClientId) {
+            const seatOwner = liveRoom.participants.get(seat.ownerClientId);
+            if (
+              seatOwner &&
+              seatOwner.name.trim().toLowerCase() === effectiveName.toLowerCase()
+            ) {
+              return reclaimParticipant(seatOwner);
+            }
+          }
+        }
+
+        // 3. Otherwise rejoin live room (reclaims offline name match, preferred open/CPU seat, or next open seat)
+        const joined = this.joinRoom({
+          roomCode: code,
+          name: effectiveName,
+          franchiseId: preferredFranchise,
+          asSpectator: false,
+        });
+        return { ...joined, rejoinedLive: true };
+      }
+    }
+
+    // Live room no longer exists (server restart or everyone left) — clone into a new room
+    const resumed = this.resumeSavedSession({
+      hostName: effectiveName,
+      franchiseId: preferredFranchise,
+      session: s,
+    });
+    return { ...resumed, rejoinedLive: false };
   }
 
   public endAuction(roomCode: string, clientId: string, nowMs = Date.now()): RoomSnapshot {
@@ -2365,6 +2647,7 @@ export class RoomManager {
       franchiseId: winningFid,
       priceCr: cleanPrice,
       soldAt: nowMs,
+      ...(rtmUsed ? { rtmUsed: true } : {}),
     });
     if (!room.soldIds.includes(player.id)) {
       room.soldIds.push(player.id);

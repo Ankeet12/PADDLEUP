@@ -1,4 +1,4 @@
-import { X } from 'lucide-react';
+import { RotateCcw, X } from 'lucide-react';
 import { formatCr, getFranchiseSquadSummary } from '../shared/auctionRules';
 import { FRANCHISE_MAP } from '../shared/franchises';
 import type { AuctionPlayer, FranchiseId, FranchiseState } from '../shared/types';
@@ -8,6 +8,8 @@ interface SquadDrawerModalProps {
   franchiseId: FranchiseId;
   franchiseState: FranchiseState;
   playerById: Map<string, AuctionPlayer>;
+  canRebid?: boolean;
+  onRebidPlayer?: (playerId: string) => void;
   onClose: () => void;
 }
 
@@ -15,6 +17,8 @@ export function SquadDrawerModal({
   franchiseId,
   franchiseState,
   playerById,
+  canRebid = false,
+  onRebidPlayer,
   onClose,
 }: SquadDrawerModalProps) {
   const info = FRANCHISE_MAP[franchiseId];
@@ -114,8 +118,23 @@ export function SquadDrawerModal({
                       </div>
                       <div className="text-[11px] text-slate-500">{player.statsSummary}</div>
                     </div>
-                    <div className="font-mono font-bold tabular-nums text-emerald-400">
-                      {formatCr(priceCr)}
+                    <div className="flex shrink-0 items-center gap-2.5">
+                      <div className="font-mono font-bold tabular-nums text-emerald-400">
+                        {formatCr(priceCr)}
+                      </div>
+                      {canRebid && onRebidPlayer && (
+                        <button
+                          type="button"
+                          data-testid={`drawer-rebid-${player.id}`}
+                          onClick={() => onRebidPlayer(player.id)}
+                          aria-label={`Rebid ${player.name}`}
+                          title={`Refund ${formatCr(priceCr)} and put ${player.name} back up for rebid`}
+                          className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded border border-amber-500/60 bg-amber-500/10 px-2 py-1 text-[10px] font-bold text-amber-300 transition-colors hover:bg-amber-500 hover:text-slate-950"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Rebid
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

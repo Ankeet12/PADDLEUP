@@ -770,20 +770,12 @@ export function ratePlayingXI(
   const keepers = xiPlayers.filter((p) => p.role === 'WK');
   const overseasInXi = xiPlayers.filter((p) => p.isOverseas).length;
 
-  const openerOne = xiPlayers[0];
-  const openerTwo = xiPlayers[1];
-  const openerOneNatural = openerOne ? isNaturalOpener(openerOne) : false;
-  const openerTwoNatural = openerTwo ? isNaturalOpener(openerTwo) : false;
-  const misplacedOpeners = [openerOne, openerTwo].filter(
-    (p): p is AuctionPlayer => Boolean(p) && !isNaturalOpener(p)
-  );
-  const openingComboLhbRhb =
-    Boolean(openerOne && openerTwo) && openerOne.battingStyle !== openerTwo.battingStyle;
-
   const hasLhb = xiPlayers.some((p) => p.battingStyle === 'LHB');
   const hasRhb = xiPlayers.some((p) => p.battingStyle === 'RHB');
 
-  // 1. Batting strength (20%): Top order, middle order, finishing and batting depth
+  // 1. Batting strength (20%): Overall quality, explosive hitting, finishing and batting depth
+  // Position-agnostic: neglects a player's listed/common battingPosition tag so versatile players
+  // (e.g. Sunil Narine opening vs batting lower order) are rated fairly on actual capability.
   const batImpactIsHitter =
     Boolean(impactBat) &&
     (impactBat!.role === 'BAT' || impactBat!.role === 'AR' || impactBat!.role === 'WK');
@@ -797,15 +789,6 @@ export function ratePlayingXI(
     (batImpactIsHitter ? 1 : 0) +
     (bowlImpactIsHitter ? 0.5 : 0);
 
-  const topOrder = xiPlayers.slice(0, 3);
-  const middleOrder = xiPlayers.slice(3, 6);
-  const finishers = xiPlayers.filter((p, idx) => {
-    const cat = getBattingSlotCategory(p);
-    return (
-      (cat === 'FINISHER' || cat === 'LOWER_MIDDLE' || (idx >= 4 && idx <= 7)) &&
-      (p.role === 'BAT' || p.role === 'WK' || p.role === 'AR')
-    );
-  });
   const avgBatQuality =
     battingUnitPlayers.length > 0
       ? battingUnitPlayers.reduce((sum, p) => sum + scoreBattingQuality(p), 0) /
@@ -816,14 +799,14 @@ export function ratePlayingXI(
       ? battingUnitPlayers.reduce((sum, p) => sum + (p.strikeRate ?? 132), 0) /
         battingUnitPlayers.length
       : 125;
-  const topOrderNaturalCount = topOrder.filter(
-    (p) => getBattingSlotCategory(p) === 'OPENER' || getBattingSlotCategory(p) === 'FLEX_OPENER' || getBattingSlotCategory(p) === 'TOP_ORDER'
+  const capableTopBatters = xiPlayers.filter(
+    (p) => (p.role === 'BAT' || p.role === 'WK' || p.role === 'AR') && scoreBattingQuality(p) >= 34
   ).length;
-  const eliteMiddleCount = middleOrder.filter(
+  const eliteMiddleCount = xiPlayers.filter(
     (p) => (p.role === 'BAT' || p.role === 'WK' || p.role === 'AR') && scoreBattingQuality(p) >= 42
   ).length;
-  const eliteFinisherCount = finishers.filter(
-    (p) => (p.strikeRate ?? 130) >= 142 || getBattingSlotCategory(p) === 'FINISHER'
+  const eliteFinisherCount = xiPlayers.filter(
+    (p) => (p.role === 'BAT' || p.role === 'WK' || p.role === 'AR') && (p.strikeRate ?? 130) >= 142
   ).length;
 
   const battingStrengthRaw =
@@ -831,10 +814,10 @@ export function ratePlayingXI(
       Math.min(2.6, battingUnitCount * 0.34) +
       Math.min(1.6, avgBatQuality / 46) +
       Math.min(1.3, Math.max(0, (avgBatSr - 125) / 16)) +
-      (topOrderNaturalCount >= 2 ? 0.85 : topOrderNaturalCount * 0.35) +
-      Math.min(0.65, eliteMiddleCount * 0.25) +
-      Math.min(0.75, eliteFinisherCount * 0.35) +
-      (openingComboLhbRhb ? 0.25 : hasLhb && hasRhb ? 0.15 : 0)) *
+      (capableTopBatters >= 3 ? 0.85 : capableTopBatters * 0.28) +
+      Math.min(0.65, eliteMiddleCount * 0.14) +
+      Math.min(0.75, eliteFinisherCount * 0.24) +
+      (hasLhb && hasRhb ? 0.25 : 0)) *
     xiScale;
 
   // 2. Bowling strength (20%): Pace, spin, death bowling, powerplay bowling and wicket-taking
@@ -907,14 +890,10 @@ export function ratePlayingXI(
   if (battersAndWks.length < 3) squadBalanceRaw -= (3 - battersAndWks.length) * 1.15;
   if (!hasPace) squadBalanceRaw -= 1.2;
   if (!hasSpin) squadBalanceRaw -= 1.2;
-  if (xiPlayers.length >= 6 && misplacedOpeners.length > 0) {
-    squadBalanceRaw -= Math.min(0.9, misplacedOpeners.length * 0.45);
-  }
   const hasIllegalOverseasSub = overseasInXi >= 4 && impactSubs.some((p) => p.isOverseas);
   if (hasIllegalOverseasSub) squadBalanceRaw -= 0.9;
-  if (hasLhb && hasRhb) squadBalanceRaw += 0.35;
+  if (hasLhb && hasRhb) squadBalanceRaw += 0.5;
   else squadBalanceRaw -= 0.7;
-  if (openingComboLhbRhb) squadBalanceRaw += 0.35;
   if (allRounders.length >= 2) squadBalanceRaw += 0.25;
   if (hasPace && hasSpin && hasLeftArm) squadBalanceRaw += 0.2;
 
@@ -1074,12 +1053,8 @@ export function ratePlayingXI(
   };
 
   // Diagnostics
-  if (openerOneNatural && openerTwoNatural) {
-    strengths.push(
-      `Natural opening pair (${openerOne.name} & ${openerTwo.name})${
-        openingComboLhbRhb ? ' with left-right combination' : ''
-      }`
-    );
+  if (hasLhb && hasRhb) {
+    strengths.push('Flexible left-right batting mix across the XI');
   }
   if (battingUnitCount >= 7) {
     strengths.push(
@@ -1123,12 +1098,6 @@ export function ratePlayingXI(
 
   if (xiPlayers.length < 11) {
     weaknesses.push(`XI is short by ${11 - xiPlayers.length} player(s)`);
-  }
-  if (xiPlayers.length >= 6 && misplacedOpeners.length > 0) {
-    const desc = misplacedOpeners
-      .map((p) => `${p.name} (${p.battingPosition ?? p.role})`)
-      .join(', ');
-    weaknesses.push(`Opening slot uses non-opener(s): ${desc}`);
   }
   if (keepers.length === 0) {
     weaknesses.push('No dedicated wicketkeeper selected in Starting XI');

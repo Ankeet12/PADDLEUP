@@ -38,12 +38,14 @@ export default function App() {
     setTimerSeconds,
     updateRoomRules,
     startAuction,
+    restartRoom,
     exportSession,
     placeBid,
     passPlayer,
     respondRtm,
     toggleAcceleratedRound,
     nominatePlayer,
+    rebidPlayer,
     pauseAuction,
     resumeAuction,
     settleNow,
@@ -255,12 +257,14 @@ export default function App() {
           onRespondRtm={respondRtm}
           onToggleAccelerated={toggleAcceleratedRound}
           onNominatePlayer={nominatePlayer}
+          onRebidPlayer={rebidPlayer}
           onExportSession={exportSession}
           onClearSavedNotice={clearSavedNotice}
           onPause={pauseAuction}
           onResume={resumeAuction}
           onSettleNow={settleNow}
           onNextSet={jumpToNextSet}
+          onRestartRoom={restartRoom}
           onEndAuction={endAuction}
           onConfirmLineup={confirmPlayingXI}
           onSelectFranchise={(fid) => selectFranchise(fid)}
@@ -279,6 +283,11 @@ export default function App() {
           franchiseId={inspectedFranchise}
           franchiseState={room.franchises[inspectedFranchise]}
           playerById={playerById}
+          canRebid={Boolean(clientId && room.hostClientId === clientId && room.phase !== 'LOBBY')}
+          onRebidPlayer={(playerId) => {
+            rebidPlayer(playerId);
+            setInspectedFranchise(null);
+          }}
           onClose={() => setInspectedFranchise(null)}
         />
       )}

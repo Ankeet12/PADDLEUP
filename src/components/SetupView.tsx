@@ -155,12 +155,14 @@ export function SetupView({
   };
 
   const handleResumeSaved = (session: SavedAuctionSession) => {
-    const cleanName = displayName.trim() || 'Auction Host';
+    const cleanName =
+      session.myOwnerName?.trim() || displayName.trim() || 'Auction Host';
+    const preferredFranchise = session.myFranchiseId ?? selectedFranchise;
     setLocalError(null);
     onClearError();
     onResumeSession({
       hostName: cleanName,
-      franchiseId: selectedFranchise,
+      franchiseId: preferredFranchise,
       session,
     });
   };
@@ -175,7 +177,7 @@ export function SetupView({
         setLocalError('Selected file is not a valid IPL Auction saved session JSON.');
         return;
       }
-      handleResumeSaved(parsed);
+      handleResumeSaved({ ...parsed, sourceType: 'imported' });
     } catch {
       setLocalError('Could not read saved session JSON file.');
     } finally {

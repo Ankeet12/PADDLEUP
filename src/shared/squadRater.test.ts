@@ -134,7 +134,7 @@ test('suggestBestPlayingXI puts natural openers in slots #1 and #2 across all 10
   }
 });
 
-test('ratePlayingXI penalizes placing a non-opener finisher in opening slot', () => {
+test('ratePlayingXI neglects listed battingPosition so moving Sunil Narine or SKY keeps rating identical', () => {
   const retained = buildRetainedPlayersMap();
   const mini = buildMiniAuctionPool();
   const miller = mini.find((p) => p.name === 'David Miller')!;
@@ -145,25 +145,35 @@ test('ratePlayingXI penalizes placing a non-opener finisher in opening slot', ()
   const impact = impactPlayerId ? byId.get(impactPlayerId) ?? null : null;
 
   const optimalRating = ratePlayingXI(optimalXi, impact);
-  assert.ok(
-    optimalRating.strengths.some((s) => /natural opening pair/i.test(s)),
-    'Expected natural opening pair strength'
-  );
 
-  // Move Suryakumar Yadav (No. 3–4) into slot #1 and push opener down
+  // Move Suryakumar Yadav (No. 3–4) into slot #1 and verify zero position penalty
   const skyIdx = optimalXi.findIndex((p) => p.name === 'Suryakumar Yadav');
-  const misordered = [...optimalXi];
-  const [sky] = misordered.splice(skyIdx, 1);
-  misordered.unshift(sky);
-  const misorderedRating = ratePlayingXI(misordered, impact);
-  assert.ok(
-    misorderedRating.weaknesses.some((w) => /non-opener/i.test(w)),
-    'Expected non-opener weakness when SKY opens'
+  const reorderedSky = [...optimalXi];
+  const [sky] = reorderedSky.splice(skyIdx, 1);
+  reorderedSky.unshift(sky);
+  const skyRating = ratePlayingXI(reorderedSky, impact);
+  assert.equal(
+    skyRating.weaknesses.some((w) => /non-opener/i.test(w)),
+    false,
+    'Expected no non-opener weakness penalty'
   );
-  assert.ok(
-    misorderedRating.overallScore <= optimalRating.overallScore,
-    'Expected misordered XI to score <= optimal XI'
+  assert.equal(skyRating.overallScore, optimalRating.overallScore);
+  assert.deepEqual(skyRating.criteriaScores, optimalRating.criteriaScores);
+
+  // Explicitly test Sunil Narine (listed as Opener) at #1 vs #8 lower order
+  const kkrRoster = [...retained.KKR];
+  const narine = kkrRoster.find((p) => p.name === 'Sunil Narine');
+  assert.ok(narine, 'Expected Sunil Narine in KKR retained squad');
+  const narineOpeningXi = [narine, ...kkrRoster.filter((p) => p.id !== narine.id)].slice(0, 11);
+  const narineLowerOrderXi = [...narineOpeningXi.slice(1), narine];
+  const narineOpenRating = ratePlayingXI(narineOpeningXi, null, null, kkrRoster);
+  const narineLowerRating = ratePlayingXI(narineLowerOrderXi, null, null, kkrRoster);
+  assert.equal(
+    narineLowerRating.overallScore,
+    narineOpenRating.overallScore,
+    'Expected Sunil Narine opening vs lower order to produce identical rating'
   );
+  assert.deepEqual(narineLowerRating.criteriaScores, narineOpenRating.criteriaScores);
 });
 
 test('suggestBestPlayingXI picks distinct Batting-2nd and Bowling-2nd Impact Subs respecting overseas cap', () => {

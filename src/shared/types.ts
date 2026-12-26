@@ -63,6 +63,7 @@ export interface SoldRecord {
   franchiseId: FranchiseId;
   priceCr: number;
   soldAt: number;
+  rtmUsed?: boolean;
 }
 
 export interface FranchiseState {
@@ -270,6 +271,7 @@ export interface SavedAuctionSession {
   // Optional client-side history metadata (backward compatible with v1 JSON files)
   myFranchiseId?: FranchiseId | null;
   myOwnerName?: string;
+  myClientId?: string;
   sourceType?: 'auto' | 'manual' | 'imported';
   totalPoolCount?: number;
   totalSets?: number;
