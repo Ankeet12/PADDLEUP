@@ -11,7 +11,12 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import { ratePlayingXI, suggestBestPlayingXI } from '../shared/squadRater';
+import {
+  deriveCriteriaScoresFallback,
+  EVALUATION_CRITERIA,
+  ratePlayingXI,
+  suggestBestPlayingXI,
+} from '../shared/squadRater';
 import type { AuctionPlayer, ConfirmedLineup, FranchiseId } from '../shared/types';
 import { FRANCHISE_MAP } from '../shared/franchises';
 import { FranchiseCrest } from './FranchiseCrest';
@@ -240,6 +245,9 @@ export function PlayingXIBuilder({
         overallScore: remoteConfirmed.overallScore,
         grade: remoteConfirmed.grade,
         subScores: remoteConfirmed.subScores,
+        criteriaScores:
+          remoteConfirmed.criteriaScores ??
+          deriveCriteriaScoresFallback(remoteConfirmed.subScores),
         overseasInXi: remoteConfirmed.overseasInXi,
         hasKeeper: remoteConfirmed.hasKeeper,
         bowlingOptionsCount: remoteConfirmed.bowlingOptionsCount,
@@ -249,9 +257,9 @@ export function PlayingXIBuilder({
       };
     }
     return isConfirmed
-      ? ratePlayingXI(xiPlayers, impactBatSecondPlayer, impactBowlSecondPlayer)
+      ? ratePlayingXI(xiPlayers, impactBatSecondPlayer, impactBowlSecondPlayer, roster)
       : null;
-  }, [remoteConfirmed, isConfirmed, xiPlayers, impactBatSecondPlayer, impactBowlSecondPlayer]);
+  }, [remoteConfirmed, isConfirmed, xiPlayers, impactBatSecondPlayer, impactBowlSecondPlayer, roster]);
 
   const requiredXi = Math.min(11, roster.length);
   const canConfirm = canEdit && !isConfirmed && xiPlayers.length > 0 && xiPlayers.length >= requiredXi;
@@ -692,9 +700,12 @@ export function PlayingXIBuilder({
             </div>
           </div>
         ) : (
-          <div className="rounded-xl border border-emerald-500/40 bg-[#0B111E] p-4 lg:col-span-4">
+          <div
+            data-testid="criteria-breakdown-panel"
+            className="rounded-xl border border-emerald-500/40 bg-[#0B111E] p-4 lg:col-span-5"
+          >
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-400">AI Squad Rating</span>
+              <span className="text-xs font-semibold text-slate-400">Overall AI Squad Rating</span>
               <span className="font-mono text-xs font-bold text-amber-400">{report.grade}</span>
             </div>
             <div className="mt-2 flex items-baseline gap-2">
@@ -706,42 +717,54 @@ export function PlayingXIBuilder({
               </span>
               <span className="font-mono text-sm font-bold text-slate-400">/ 10</span>
             </div>
-            <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-slate-300">
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] tabular-nums text-slate-300">
               <span>XI: {xiPlayers.length}/11</span>
               <span>·</span>
               <span className={report.overseasInXi > 4 ? 'font-bold text-rose-400' : ''}>
-                Overseas: {report.overseasInXi}/4
+                OS: {report.overseasInXi}/4
               </span>
               <span>·</span>
               <span>Est. Score: {report.projectedTotal}</span>
             </div>
 
-            <div className="mt-4 space-y-2 border-t border-slate-800 pt-3 text-xs">
-              {[
-                { label: 'Batting Depth', value: report.subScores.battingDepth },
-                { label: 'Bowling Variety', value: report.subScores.bowlingVariety },
-                { label: 'IPL Pedigree', value: report.subScores.pedigree },
-                { label: 'XI Balance', value: report.subScores.balance },
-              ].map((m) => (
-                <div key={m.label}>
-                  <div className="flex justify-between font-mono text-[11px] tabular-nums">
-                    <span className="text-slate-400">{m.label}</span>
-                    <span className="font-bold text-slate-200">{m.value.toFixed(1)}/10</span>
+            <div className="mt-4 space-y-2.5 border-t border-slate-800 pt-3">
+              {EVALUATION_CRITERIA.map((criterion, idx) => {
+                const value = report.criteriaScores[criterion.key];
+                return (
+                  <div key={criterion.key} data-testid={`criterion-${criterion.key}`}>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[11px] font-bold text-white">
+                        {idx + 1}. {criterion.label}
+                        <span className="ml-1.5 font-mono text-[10px] font-medium text-slate-500">
+                          ({Math.round(criterion.weight * 100)}%)
+                        </span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] font-bold tabular-nums text-emerald-400">
+                        {value.toFixed(1)}/10
+                      </span>
+                    </div>
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                        style={{ width: `${Math.min(100, value * 10)}%` }}
+                      />
+                    </div>
+                    <p className="mt-0.5 text-[10px] leading-snug text-slate-400">
+                      {criterion.description}
+                    </p>
                   </div>
-                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800">
-                    <div
-                      className="h-full rounded-full bg-amber-500 transition-all duration-200"
-                      style={{ width: `${Math.min(100, m.value * 10)}%` }}
-                    />
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
 
         {/* Right Panel: Dual Impact Sub Slots (+ Strengths & Gaps ONLY after confirm) */}
-        <div className="flex flex-col justify-between rounded-xl border border-slate-800 bg-[#0B111E] p-4 lg:col-span-8">
+        <div
+          className={`flex flex-col justify-between rounded-xl border border-slate-800 bg-[#0B111E] p-4 ${
+            isConfirmed && report ? 'lg:col-span-7' : 'lg:col-span-8'
+          }`}
+        >
           {isConfirmed && report ? (
             <div className="mb-4 grid grid-cols-1 gap-4 border-b border-slate-800 pb-4 sm:grid-cols-2">
               <div>

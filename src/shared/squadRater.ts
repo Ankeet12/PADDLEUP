@@ -1,4 +1,78 @@
-import type { AuctionPlayer } from './types';
+import type { AuctionPlayer, CriteriaScores } from './types';
+
+export interface EvaluationCriterionMeta {
+  key: keyof CriteriaScores;
+  label: string;
+  shortLabel: string;
+  description: string;
+  weight: number; // sums to 1.0 (100%)
+}
+
+export const EVALUATION_CRITERIA: EvaluationCriterionMeta[] = [
+  {
+    key: 'battingStrength',
+    label: 'Batting strength',
+    shortLabel: 'Batting',
+    description: 'Top order, middle order, finishing and batting depth.',
+    weight: 0.2,
+  },
+  {
+    key: 'bowlingStrength',
+    label: 'Bowling strength',
+    shortLabel: 'Bowling',
+    description: 'Pace, spin, death bowling, powerplay bowling and wicket-taking.',
+    weight: 0.2,
+  },
+  {
+    key: 'allRounders',
+    label: 'All-rounders',
+    shortLabel: 'All-Rounders',
+    description: 'Quality, versatility and genuine batting/bowling contributions.',
+    weight: 0.1,
+  },
+  {
+    key: 'squadBalance',
+    label: 'Squad balance',
+    shortLabel: 'Balance',
+    description: 'Right-left combinations, role coverage and no major weaknesses.',
+    weight: 0.15,
+  },
+  {
+    key: 'iplProven',
+    label: 'IPL proven performance',
+    shortLabel: 'IPL Proven',
+    description: "Players' actual IPL records, consistency and experience.",
+    weight: 0.1,
+  },
+  {
+    key: 'impactPlayer',
+    label: 'Impact Player strength',
+    shortLabel: 'Impact Sub',
+    description: 'Quality of substitute options and tactical flexibility.',
+    weight: 0.1,
+  },
+  {
+    key: 'benchStrength',
+    label: 'Bench strength',
+    shortLabel: 'Bench',
+    description: 'Backup quality for injuries, form and role replacements.',
+    weight: 0.05,
+  },
+  {
+    key: 'captaincy',
+    label: 'Captaincy and leadership',
+    shortLabel: 'Captaincy',
+    description: 'Captaincy record, tactical ability and leadership.',
+    weight: 0.05,
+  },
+  {
+    key: 'bigMatchAbility',
+    label: 'Big-match ability',
+    shortLabel: 'Big-Match',
+    description: 'Clutch temperament, playoffs and knockout track record.',
+    weight: 0.05,
+  },
+];
 
 export interface SquadRatingReport {
   overallScore: number;
@@ -9,12 +83,200 @@ export interface SquadRatingReport {
     pedigree: number;
     balance: number;
   };
+  criteriaScores: CriteriaScores;
   overseasInXi: number;
   hasKeeper: boolean;
   bowlingOptionsCount: number;
   projectedTotal: number;
   strengths: string[];
   weaknesses: string[];
+}
+
+export function deriveCriteriaScoresFallback(subScores: SquadRatingReport['subScores']): CriteriaScores {
+  return {
+    battingStrength: subScores.battingDepth,
+    bowlingStrength: subScores.bowlingVariety,
+    allRounders: clamp10((subScores.battingDepth + subScores.bowlingVariety) / 2),
+    squadBalance: subScores.balance,
+    iplProven: subScores.pedigree,
+    impactPlayer: subScores.balance,
+    benchStrength: clamp10(subScores.pedigree * 0.85),
+    captaincy: subScores.pedigree,
+    bigMatchAbility: subScores.pedigree,
+  };
+}
+
+// Curated IPL leadership tiers (captaincy record, trophies, tactical acumen)
+const CAPTAIN_LEADERSHIP_SCORES: Record<string, number> = {
+  'ms dhoni': 9.8,
+  'rohit sharma': 9.7,
+  'gautam gambhir': 9.3,
+  'david warner': 9.0,
+  'shane warne': 9.4,
+  'adam gilchrist': 9.1,
+  'shreyas iyer': 8.9,
+  'hardik pandya': 8.8,
+  'pat cummins': 9.2,
+  'virat kohli': 8.7,
+  'kane williamson': 8.9,
+  'ruturaj gaikwad': 8.1,
+  'shubman gill': 8.2,
+  'suryakumar yadav': 8.3,
+  'rishabh pant': 8.2,
+  'kl rahul': 8.1,
+  'sanju samson': 8.3,
+  'axar patel': 8.0,
+  'ajinkya rahane': 8.3,
+  'faf du plessis': 8.4,
+  'rajat patidar': 8.0,
+  'jasprit bumrah': 8.3,
+  'jos buttler': 8.4,
+  'ben stokes': 8.5,
+  'aiden markram': 8.1,
+  'rashid khan': 8.2,
+  'ravichandran ashwin': 8.2,
+  'ravindra jadeja': 7.8,
+  'mitchell marsh': 7.9,
+  'nicholas pooran': 7.9,
+  'nitish rana': 7.6,
+  'shikhar dhawan': 7.9,
+  'dinesh karthik': 7.9,
+  'kieron pollard': 8.3,
+  'ab de villiers': 8.1,
+  'suresh raina': 8.1,
+  'sourav ganguly': 8.8,
+  'sachin tendulkar': 8.7,
+  'virender sehwag': 8.0,
+  'eoin morgan': 8.6,
+  'ricky ponting': 9.2,
+  'brendon mccullum': 8.3,
+  'mahela jayawardene': 8.7,
+  'kumar sangakkara': 8.6,
+  'steve smith': 8.6,
+  'aaron finch': 8.2,
+  'shakib al hasan': 7.8,
+  'sam curran': 7.6,
+  'jitesh sharma': 7.4,
+  'riyan parag': 7.2,
+  'venkatesh iyer': 7.3,
+  'david miller': 7.7,
+};
+
+// Known IPL death / powerplay specialist pacers and clutch big-match icons
+const DEATH_POWERPLAY_SPECIALISTS = new Set([
+  'jasprit bumrah',
+  'trent boult',
+  'mitchell starc',
+  'josh hazlewood',
+  'matheesha pathirana',
+  'arshdeep singh',
+  'bhuvneshwar kumar',
+  'mohammed shami',
+  'deepak chahar',
+  'jofra archer',
+  'pat cummins',
+  'harshal patel',
+  'kagiso rabada',
+  'sandeep sharma',
+  'mohammed siraj',
+  't natarajan',
+  'lasith malinga',
+  'dwayne bravo',
+  'dale steyn',
+  'zaheer khan',
+  'ashish nehra',
+  'mitchell johnson',
+  'lockie ferguson',
+  'anrich nortje',
+  'marco jansen',
+  'avesh khan',
+  'mustafizur rahman',
+  'sunil narine',
+  'rashid khan',
+  'yuzvendra chahal',
+  'kuldeep yadav',
+  'varun chakaravarthy',
+  'noor ahmad',
+]);
+
+const BIG_MATCH_ICONS = new Set([
+  'jasprit bumrah',
+  'hardik pandya',
+  'rohit sharma',
+  'ms dhoni',
+  'virat kohli',
+  'suryakumar yadav',
+  'ravindra jadeja',
+  'sunil narine',
+  'andre russell',
+  'kieron pollard',
+  'lasith malinga',
+  'dwayne bravo',
+  'pat cummins',
+  'mitchell starc',
+  'josh hazlewood',
+  'trent boult',
+  'rashid khan',
+  'shreyas iyer',
+  'ben stokes',
+  'jos buttler',
+  'david warner',
+  'shane watson',
+  'suresh raina',
+  'ab de villiers',
+  'chris gayle',
+  'gautam gambhir',
+  'david miller',
+  'glenn maxwell',
+  'heinrich klaasen',
+  'travis head',
+  'axar patel',
+  'kuldeep yadav',
+  'varun chakaravarthy',
+  'arshdeep singh',
+  'bhuvneshwar kumar',
+  'matheesha pathirana',
+  'tilak varma',
+  'shubman gill',
+  'rishabh pant',
+  'kl rahul',
+  'sanju samson',
+  'yashasvi jaiswal',
+  'abhishek sharma',
+  'phil salt',
+  'nicholas pooran',
+  'marco jansen',
+  'jofra archer',
+  'kagiso rabada',
+  'yuzvendra chahal',
+  'mohammed shami',
+  'mitchell marsh',
+  'sachin tendulkar',
+  'adam gilchrist',
+  'shane warne',
+  'ricky ponting',
+  'brendon mccullum',
+  'kumar sangakkara',
+  'mahela jayawardene',
+  'dale steyn',
+  'anil kumble',
+  'harbhajan singh',
+  'zaheer khan',
+  'yuvraj singh',
+  'shikhar dhawan',
+  'dinesh karthik',
+]);
+
+function parseIplWickets(statsSummary?: string): number {
+  if (!statsSummary) return 0;
+  const match = statsSummary.match(/(\d[\d,]*)\s*(?:ipl\s*)?wkts?/i);
+  return match ? Number(match[1].replace(/,/g, '')) : 0;
+}
+
+function parseIplRuns(statsSummary?: string): number {
+  if (!statsSummary) return 0;
+  const match = statsSummary.match(/(\d[\d,]*)\s*(?:ipl\s*)?runs?/i);
+  return match ? Number(match[1].replace(/,/g, '')) : 0;
 }
 
 function clamp10(val: number): number {
@@ -456,7 +718,8 @@ export function suggestBestPlayingXI(
 export function ratePlayingXI(
   xiPlayers: AuctionPlayer[],
   impactBatSecondPlayer: AuctionPlayer | null,
-  impactBowlSecondPlayer?: AuctionPlayer | null
+  impactBowlSecondPlayer?: AuctionPlayer | null,
+  fullRoster?: AuctionPlayer[]
 ): SquadRatingReport {
   const isDualImpactMode = impactBowlSecondPlayer !== undefined;
   const impactBat = impactBatSecondPlayer;
@@ -476,10 +739,22 @@ export function ratePlayingXI(
   const weaknesses: string[] = [];
 
   if (xiPlayers.length === 0) {
+    const emptyCriteria: CriteriaScores = {
+      battingStrength: 1.0,
+      bowlingStrength: 1.0,
+      allRounders: 1.0,
+      squadBalance: 1.0,
+      iplProven: 1.0,
+      impactPlayer: 1.0,
+      benchStrength: 1.0,
+      captaincy: 1.0,
+      bigMatchAbility: 1.0,
+    };
     return {
       overallScore: 1.0,
       grade: 'Incomplete Squad',
       subScores: { battingDepth: 1.0, bowlingVariety: 1.0, pedigree: 1.0, balance: 1.0 },
+      criteriaScores: emptyCriteria,
       overseasInXi: 0,
       hasKeeper: false,
       bowlingOptionsCount: 0,
@@ -489,6 +764,7 @@ export function ratePlayingXI(
     };
   }
 
+  const xiScale = xiPlayers.length < 11 ? xiPlayers.length / 11 : 1;
   const battersAndWks = xiPlayers.filter((p) => p.role === 'BAT' || p.role === 'WK');
   const allRounders = xiPlayers.filter((p) => p.role === 'AR');
   const keepers = xiPlayers.filter((p) => p.role === 'WK');
@@ -507,96 +783,295 @@ export function ratePlayingXI(
   const hasLhb = xiPlayers.some((p) => p.battingStyle === 'LHB');
   const hasRhb = xiPlayers.some((p) => p.battingStyle === 'RHB');
 
-  const avgSr =
-    effectiveSquad.reduce((sum, p) => sum + (p.strikeRate ?? 132), 0) / effectiveSquad.length;
+  // 1. Batting strength (20%): Top order, middle order, finishing and batting depth
   const batImpactIsHitter =
     Boolean(impactBat) &&
     (impactBat!.role === 'BAT' || impactBat!.role === 'AR' || impactBat!.role === 'WK');
-  const bowlImpactIsHitter =
-    Boolean(impactBowl) && impactBowl!.role === 'AR';
+  const bowlImpactIsHitter = Boolean(impactBowl) && impactBowl!.role === 'AR';
+  const battingUnitPlayers = effectiveSquad.filter(
+    (p) => p.role === 'BAT' || p.role === 'WK' || p.role === 'AR'
+  );
   const battingUnitCount =
     battersAndWks.length +
     allRounders.length +
     (batImpactIsHitter ? 1 : 0) +
     (bowlImpactIsHitter ? 0.5 : 0);
 
-  let battingDepth =
-    3.2 +
-    Math.min(4.0, battingUnitCount * 0.62) +
-    (hasLhb && hasRhb ? 0.9 : 0.2) +
-    Math.min(1.9, Math.max(0, (avgSr - 125) / 14)) +
-    (isDualImpactMode && batImpactIsHitter && (impactBat!.strikeRate ?? 130) >= 140 ? 0.25 : 0);
-  if (xiPlayers.length < 11) {
-    battingDepth *= xiPlayers.length / 11;
-  }
+  const topOrder = xiPlayers.slice(0, 3);
+  const middleOrder = xiPlayers.slice(3, 6);
+  const finishers = xiPlayers.filter((p, idx) => {
+    const cat = getBattingSlotCategory(p);
+    return (
+      (cat === 'FINISHER' || cat === 'LOWER_MIDDLE' || (idx >= 4 && idx <= 7)) &&
+      (p.role === 'BAT' || p.role === 'WK' || p.role === 'AR')
+    );
+  });
+  const avgBatQuality =
+    battingUnitPlayers.length > 0
+      ? battingUnitPlayers.reduce((sum, p) => sum + scoreBattingQuality(p), 0) /
+        battingUnitPlayers.length
+      : 30;
+  const avgBatSr =
+    battingUnitPlayers.length > 0
+      ? battingUnitPlayers.reduce((sum, p) => sum + (p.strikeRate ?? 132), 0) /
+        battingUnitPlayers.length
+      : 125;
+  const topOrderNaturalCount = topOrder.filter(
+    (p) => getBattingSlotCategory(p) === 'OPENER' || getBattingSlotCategory(p) === 'FLEX_OPENER' || getBattingSlotCategory(p) === 'TOP_ORDER'
+  ).length;
+  const eliteMiddleCount = middleOrder.filter(
+    (p) => (p.role === 'BAT' || p.role === 'WK' || p.role === 'AR') && scoreBattingQuality(p) >= 42
+  ).length;
+  const eliteFinisherCount = finishers.filter(
+    (p) => (p.strikeRate ?? 130) >= 142 || getBattingSlotCategory(p) === 'FINISHER'
+  ).length;
 
+  const battingStrengthRaw =
+    (2.3 +
+      Math.min(2.6, battingUnitCount * 0.34) +
+      Math.min(1.6, avgBatQuality / 46) +
+      Math.min(1.3, Math.max(0, (avgBatSr - 125) / 16)) +
+      (topOrderNaturalCount >= 2 ? 0.85 : topOrderNaturalCount * 0.35) +
+      Math.min(0.65, eliteMiddleCount * 0.25) +
+      Math.min(0.75, eliteFinisherCount * 0.35) +
+      (openingComboLhbRhb ? 0.25 : hasLhb && hasRhb ? 0.15 : 0)) *
+    xiScale;
+
+  // 2. Bowling strength (20%): Pace, spin, death bowling, powerplay bowling and wicket-taking
   const bowlingUnit = effectiveSquad.filter((p) => p.role === 'BOWL' || p.role === 'AR');
-  const bowlImpactIsBowler =
-    Boolean(impactBowl) && (impactBowl!.role === 'BOWL' || impactBowl!.role === 'AR');
-  const hasPace = bowlingUnit.some((p) => /fast|medium/i.test(p.bowlingStyle));
-  const hasSpin = bowlingUnit.some((p) => /spin|offbreak|legbreak|orthodox/i.test(p.bowlingStyle));
+  const paceOptions = bowlingUnit.filter(isPaceBowler);
+  const spinOptions = bowlingUnit.filter(isSpinBowler);
+  const hasPace = paceOptions.length > 0;
+  const hasSpin = spinOptions.length > 0;
   const hasLeftArm = bowlingUnit.some((p) => /left-arm/i.test(p.bowlingStyle));
   const avgEcon =
     bowlingUnit.length > 0
-      ? bowlingUnit.reduce((sum, p) => sum + (p.economy ?? 8.4), 0) / bowlingUnit.length
+      ? bowlingUnit.reduce((sum, p) => sum + (p.economy ?? 8.5), 0) / bowlingUnit.length
       : 9.8;
+  const avgBowlQuality =
+    bowlingUnit.length > 0
+      ? bowlingUnit.reduce((sum, p) => sum + scoreBowlingQuality(p), 0) / bowlingUnit.length
+      : 28;
+  const deathPowerplayCount = bowlingUnit.filter((p) => {
+    const nm = p.name.trim().toLowerCase();
+    return (
+      DEATH_POWERPLAY_SPECIALISTS.has(nm) ||
+      (p.role === 'BOWL' && (p.economy ?? 8.8) <= 7.85 && p.iplCaps >= 30)
+    );
+  }).length;
+  const wicketTakers = bowlingUnit.filter(
+    (p) => parseIplWickets(p.statsSummary) >= 75 || (p.role === 'BOWL' && p.iplCaps >= 60)
+  ).length;
 
-  let bowlingVariety =
-    2.4 +
-    Math.min(3.8, bowlingUnit.length * 0.68) +
-    (hasPace ? 1.0 : 0) +
-    (hasSpin ? 1.1 : 0) +
-    (hasLeftArm ? 0.7 : 0) +
-    Math.min(1.2, Math.max(0, (9.0 - avgEcon) * 0.65)) +
-    (isDualImpactMode && bowlImpactIsBowler && (impactBowl!.economy ?? 8.6) <= 7.8 ? 0.25 : 0);
-  if (xiPlayers.length < 11) {
-    bowlingVariety *= xiPlayers.length / 11;
+  const bowlingStrengthRaw =
+    (1.8 +
+      Math.min(2.6, bowlingUnit.length * 0.44) +
+      Math.min(1.5, avgBowlQuality / 48) +
+      (hasPace ? 0.85 : 0) +
+      (hasSpin ? 0.95 : 0) +
+      (hasLeftArm ? 0.4 : 0) +
+      Math.min(1.0, Math.max(0, (9.0 - avgEcon) * 0.65)) +
+      Math.min(0.8, deathPowerplayCount * 0.28) +
+      Math.min(0.5, wicketTakers * 0.18)) *
+    xiScale;
+
+  // 3. All-rounders (10%): Quality, versatility and genuine batting/bowling contributions
+  const arInEffective = effectiveSquad.filter((p) => p.role === 'AR');
+  const genuineArs = arInEffective.filter((p) => {
+    const hasBat = (p.strikeRate ?? 125) >= 126 || parseIplRuns(p.statsSummary) >= 600;
+    const hasBowl = (p.economy ?? 9.2) <= 8.85 || parseIplWickets(p.statsSummary) >= 25;
+    return (hasBat && hasBowl) || p.iplCaps >= 50 || (p.retainedPriceCr ?? p.basePriceCr) >= 6;
+  });
+  const hasPaceAr = arInEffective.some(isPaceBowler);
+  const hasSpinAr = arInEffective.some(isSpinBowler);
+  const avgArQuality =
+    arInEffective.length > 0
+      ? arInEffective.reduce((sum, p) => sum + scorePlayerPedigree(p), 0) / arInEffective.length
+      : 0;
+  const allRoundersRaw =
+    arInEffective.length === 0
+      ? 2.2 * xiScale
+      : (2.8 +
+          Math.min(2.8, allRounders.length * 1.1) +
+          Math.min(1.8, genuineArs.length * 0.75) +
+          Math.min(1.6, avgArQuality / 48) +
+          (hasPaceAr && hasSpinAr ? 1.0 : hasPaceAr || hasSpinAr ? 0.4 : 0)) *
+        xiScale;
+
+  // 4. Squad balance (15%): Right-left combinations, role coverage and no major weaknesses
+  let squadBalanceRaw = 9.4;
+  if (xiPlayers.length < 11) squadBalanceRaw -= (11 - xiPlayers.length) * 0.75;
+  if (keepers.length === 0) squadBalanceRaw -= 2.4;
+  if (overseasInXi > 4) squadBalanceRaw -= (overseasInXi - 4) * 1.9;
+  if (bowlingUnit.length < 5) squadBalanceRaw -= (5 - bowlingUnit.length) * 1.35;
+  if (battersAndWks.length < 3) squadBalanceRaw -= (3 - battersAndWks.length) * 1.15;
+  if (!hasPace) squadBalanceRaw -= 1.2;
+  if (!hasSpin) squadBalanceRaw -= 1.2;
+  if (xiPlayers.length >= 6 && misplacedOpeners.length > 0) {
+    squadBalanceRaw -= Math.min(0.9, misplacedOpeners.length * 0.45);
   }
+  const hasIllegalOverseasSub = overseasInXi >= 4 && impactSubs.some((p) => p.isOverseas);
+  if (hasIllegalOverseasSub) squadBalanceRaw -= 0.9;
+  if (hasLhb && hasRhb) squadBalanceRaw += 0.35;
+  else squadBalanceRaw -= 0.7;
+  if (openingComboLhbRhb) squadBalanceRaw += 0.35;
+  if (allRounders.length >= 2) squadBalanceRaw += 0.25;
+  if (hasPace && hasSpin && hasLeftArm) squadBalanceRaw += 0.2;
 
+  // 5. IPL proven performance (10%): Players' actual IPL records, consistency and experience
   const avgCaps =
     effectiveSquad.reduce((sum, p) => sum + p.iplCaps, 0) / effectiveSquad.length;
   const highPedigreeStars = effectiveSquad.filter(
     (p) => p.iplCaps >= 60 || p.basePriceCr >= 1.5 || (p.retainedPriceCr ?? 0) >= 10
   ).length;
+  const seasonedCenturions = effectiveSquad.filter((p) => p.iplCaps >= 100).length;
+  const strongRecordCount = effectiveSquad.filter(
+    (p) =>
+      parseIplRuns(p.statsSummary) >= 2000 ||
+      parseIplWickets(p.statsSummary) >= 85 ||
+      (p.strikeRate ?? 0) >= 145 ||
+      (p.role === 'BOWL' && (p.economy ?? 9.5) <= 7.8)
+  ).length;
+  const iplProvenRaw =
+    (2.4 +
+      Math.min(3.2, avgCaps / 26) +
+      Math.min(2.2, highPedigreeStars * 0.42) +
+      Math.min(1.1, seasonedCenturions * 0.32) +
+      Math.min(1.3, strongRecordCount * 0.24)) *
+    xiScale;
 
-  let pedigree = 3.0 + Math.min(4.0, avgCaps / 22) + Math.min(3.0, highPedigreeStars * 0.55);
-  if (xiPlayers.length < 11) {
-    pedigree *= xiPlayers.length / 11;
-  }
-
-  let balance = 10.0;
-  if (xiPlayers.length < 11) balance -= (11 - xiPlayers.length) * 0.7;
-  if (keepers.length === 0) balance -= 2.2;
-  if (overseasInXi > 4) balance -= (overseasInXi - 4) * 1.8;
-  if (bowlingUnit.length < 5) balance -= (5 - bowlingUnit.length) * 1.3;
-  if (battersAndWks.length < 3) balance -= (3 - battersAndWks.length) * 1.1;
-  if (xiPlayers.length >= 6 && misplacedOpeners.length > 0) {
-    balance -= Math.min(0.8, misplacedOpeners.length * 0.4);
-  }
-  const hasIllegalOverseasSub = overseasInXi >= 4 && impactSubs.some((p) => p.isOverseas);
-  if (hasIllegalOverseasSub) {
-    balance -= 0.8;
-  }
+  // 6. Impact Player strength (10%): Quality of substitute options and tactical flexibility
+  const bowlImpactIsBowler =
+    Boolean(impactBowl) && (impactBowl!.role === 'BOWL' || impactBowl!.role === 'AR');
+  let impactPlayerRaw = 2.0;
   if (isDualImpactMode) {
-    if (impactBat) balance = Math.min(10, balance + 0.25);
-    if (impactBowl) balance = Math.min(10, balance + 0.25);
+    let batSlotScore = 0;
+    if (impactBat) {
+      const legal = !(overseasInXi >= 4 && impactBat.isOverseas);
+      const roleFit =
+        impactBat.role === 'BAT' || impactBat.role === 'WK'
+          ? 1.5
+          : impactBat.role === 'AR'
+          ? 1.3
+          : 0.2;
+      const qual = Math.min(2.2, scoreBattingQuality(impactBat) / 36);
+      const srEdge = (impactBat.strikeRate ?? 128) >= 145 ? 0.8 : (impactBat.strikeRate ?? 128) >= 135 ? 0.4 : 0.1;
+      batSlotScore = (roleFit + qual + srEdge) * (legal ? 1 : 0.45);
+    }
+    let bowlSlotScore = 0;
+    if (impactBowl) {
+      const legal = !(overseasInXi >= 4 && impactBowl.isOverseas);
+      const roleFit = impactBowl.role === 'BOWL' ? 1.6 : impactBowl.role === 'AR' ? 1.25 : 0.2;
+      const qual = Math.min(2.2, scoreBowlingQuality(impactBowl) / 36);
+      const econEdge = (impactBowl.economy ?? 8.6) <= 7.8 ? 0.8 : (impactBowl.economy ?? 8.6) <= 8.3 ? 0.4 : 0.1;
+      bowlSlotScore = (roleFit + qual + econEdge) * (legal ? 1 : 0.45);
+    }
+    const flexBonus =
+      impactBat && impactBowl && batImpactIsHitter && bowlImpactIsBowler ? 0.9 : 0;
+    impactPlayerRaw = (1.1 + batSlotScore + bowlSlotScore + flexBonus) * xiScale;
   } else if (impactBat) {
-    balance = Math.min(10, balance + 0.4);
+    const legal = !(overseasInXi >= 4 && impactBat.isOverseas);
+    impactPlayerRaw =
+      (2.4 + Math.min(4.8, scorePlayerPedigree(impactBat) / 14) + (legal ? 0.9 : -1.5)) * xiScale;
   }
 
-  const subScores = {
-    battingDepth: clamp10(battingDepth),
-    bowlingVariety: clamp10(bowlingVariety),
-    pedigree: clamp10(pedigree),
-    balance: clamp10(balance),
+  // 7. Bench strength (5%): Backup quality for injuries, form and role replacements
+  const activeIds = new Set<string>(xiPlayers.map((p) => p.id));
+  if (impactBat) activeIds.add(impactBat.id);
+  if (impactBowl) activeIds.add(impactBowl.id);
+  const benchPool = fullRoster
+    ? fullRoster.filter((p) => !activeIds.has(p.id))
+    : [];
+  let benchStrengthRaw: number;
+  if (!fullRoster) {
+    // Fallback when called without fullRoster (keeps legacy 2/3-arg callers balanced)
+    benchStrengthRaw = Math.max(4.5, Math.min(7.5, 4.0 + impactSubs.length * 1.4));
+  } else if (benchPool.length === 0) {
+    benchStrengthRaw = 2.0;
+  } else {
+    const topBench = [...benchPool]
+      .sort((a, b) => scorePlayerPedigree(b) - scorePlayerPedigree(a))
+      .slice(0, 6);
+    const avgTopBenchQual =
+      topBench.reduce((sum, p) => sum + scorePlayerPedigree(p), 0) / topBench.length;
+    const hasBenchWk = benchPool.some((p) => p.role === 'WK');
+    const hasBenchBat = benchPool.some((p) => p.role === 'BAT' || p.role === 'WK');
+    const hasBenchAr = benchPool.some((p) => p.role === 'AR');
+    const hasBenchPace = benchPool.some(isPaceBowler);
+    const hasBenchSpin = benchPool.some(isSpinBowler);
+    const coverCount =
+      (hasBenchWk ? 1 : 0) +
+      (hasBenchBat ? 1 : 0) +
+      (hasBenchAr ? 1 : 0) +
+      (hasBenchPace ? 1 : 0) +
+      (hasBenchSpin ? 1 : 0);
+    benchStrengthRaw =
+      1.8 +
+      Math.min(2.6, benchPool.length * 0.36) +
+      Math.min(2.8, avgTopBenchQual / 22) +
+      coverCount * 0.56;
+  }
+
+  // 8. Captaincy and leadership (5%): Captaincy record, tactical ability and leadership
+  const leadershipScores = xiPlayers
+    .map((p) => {
+      const key = p.name.trim().toLowerCase();
+      if (CAPTAIN_LEADERSHIP_SCORES[key] !== undefined) return CAPTAIN_LEADERSHIP_SCORES[key];
+      // Heuristic fallback for emerging / uncurated players
+      const expBase = 4.6 + Math.min(2.4, p.iplCaps / 55);
+      const maturityBonus = p.age >= 29 && p.age <= 37 ? 0.45 : p.age >= 25 ? 0.2 : 0;
+      const marqueeBonus = (p.retainedPriceCr ?? p.basePriceCr) >= 12 ? 0.45 : 0;
+      return expBase + maturityBonus + marqueeBonus;
+    })
+    .sort((a, b) => b - a);
+  const skipperScore = leadershipScores[0] ?? 4.0;
+  const viceSkipperScore = leadershipScores[1] ?? skipperScore * 0.85;
+  const seniorLeaders = leadershipScores.filter((s) => s >= 7.8).length;
+  const captaincyRaw =
+    (skipperScore * 0.65 + viceSkipperScore * 0.25 + Math.min(1.0, seniorLeaders * 0.28)) * xiScale;
+
+  // 9. Big-match ability (5%): Clutch temperament, playoffs & knockout track record
+  const clutchMatches = effectiveSquad.filter((p) =>
+    BIG_MATCH_ICONS.has(p.name.trim().toLowerCase())
+  ).length;
+  const calmFinishers = effectiveSquad.filter(
+    (p) => (p.role === 'BAT' || p.role === 'AR' || p.role === 'WK') && p.iplCaps >= 45 && (p.strikeRate ?? 0) >= 138
+  ).length;
+  const bigGameBowlers = bowlingUnit.filter(
+    (p) => p.iplCaps >= 45 && (p.economy ?? 9.0) <= 8.15
+  ).length;
+  const bigMatchRaw =
+    (2.6 +
+      Math.min(4.2, clutchMatches * 0.72) +
+      Math.min(1.4, calmFinishers * 0.35) +
+      Math.min(1.4, bigGameBowlers * 0.42) +
+      Math.min(0.6, avgCaps / 120)) *
+    xiScale;
+
+  const criteriaScores: CriteriaScores = {
+    battingStrength: clamp10(battingStrengthRaw),
+    bowlingStrength: clamp10(bowlingStrengthRaw),
+    allRounders: clamp10(allRoundersRaw),
+    squadBalance: clamp10(squadBalanceRaw),
+    iplProven: clamp10(iplProvenRaw),
+    impactPlayer: clamp10(impactPlayerRaw),
+    benchStrength: clamp10(benchStrengthRaw),
+    captaincy: clamp10(captaincyRaw),
+    bigMatchAbility: clamp10(bigMatchRaw),
   };
 
+  // Weighted overall score out of 10 from the exact 9 criteria weights
   const overallScore = clamp10(
-    subScores.battingDepth * 0.28 +
-      subScores.bowlingVariety * 0.28 +
-      subScores.pedigree * 0.22 +
-      subScores.balance * 0.22
+    EVALUATION_CRITERIA.reduce((sum, c) => sum + criteriaScores[c.key] * c.weight, 0)
   );
+
+  // Backward-compatible 4 subScores derived from the 9 criteria
+  const subScores = {
+    battingDepth: criteriaScores.battingStrength,
+    bowlingVariety: criteriaScores.bowlingStrength,
+    pedigree: criteriaScores.iplProven,
+    balance: criteriaScores.squadBalance,
+  };
 
   // Diagnostics
   if (openerOneNatural && openerTwoNatural) {
@@ -616,6 +1091,12 @@ export function ratePlayingXI(
       `Balanced ${bowlingUnit.length}-option attack pairing pace & spin${hasLeftArm ? ' with left-arm angle' : ''}`
     );
   }
+  if (deathPowerplayCount >= 2) {
+    strengths.push(`Strong new-ball & death bowling core (${deathPowerplayCount} specialists)`);
+  }
+  if (allRounders.length >= 2 && criteriaScores.allRounders >= 7.0) {
+    strengths.push(`Versatile all-rounder unit (${allRounders.length} two-discipline options)`);
+  }
   if (isDualImpactMode && batImpactIsHitter && impactBat) {
     strengths.push(`Chasing Impact edge: ${impactBat.name} reinforces batting 2nd`);
   }
@@ -625,8 +1106,19 @@ export function ratePlayingXI(
   if (highPedigreeStars >= 4) {
     strengths.push(`Proven IPL core with ${highPedigreeStars} marquee capped stars`);
   }
-  if (hasLhb && hasRhb && !(openerOneNatural && openerTwoNatural && openingComboLhbRhb)) {
-    strengths.push('Left-right batting combinations across phases');
+  if (skipperScore >= 8.5) {
+    const skipperName = xiPlayers.reduce((best, p) => {
+      const s = CAPTAIN_LEADERSHIP_SCORES[p.name.trim().toLowerCase()] ?? 0;
+      const bestS = CAPTAIN_LEADERSHIP_SCORES[best.name.trim().toLowerCase()] ?? 0;
+      return s > bestS ? p : best;
+    }, xiPlayers[0]).name;
+    strengths.push(`Proven leadership anchor in ${skipperName}`);
+  }
+  if (clutchMatches >= 4) {
+    strengths.push(`Big-match pedigree with ${clutchMatches} knockout/clutch performers`);
+  }
+  if (fullRoster && benchPool.length >= 5 && criteriaScores.benchStrength >= 7.0) {
+    strengths.push(`Deep bench coverage (${benchPool.length} backup players ready)`);
   }
 
   if (xiPlayers.length < 11) {
@@ -653,6 +1145,12 @@ export function ratePlayingXI(
   if (!hasSpin) {
     weaknesses.push('Missing a frontline spinner for middle overs');
   }
+  if (allRounders.length === 0) {
+    weaknesses.push('No genuine all-rounder in Starting XI — limits tactical flexibility');
+  }
+  if (fullRoster && benchPool.length < 3) {
+    weaknesses.push('Thin bench depth — limited cover for injuries or form dips');
+  }
   if (isDualImpactMode) {
     if (!impactBat) {
       weaknesses.push('Impact Sub (If Batting 2nd) slot is empty');
@@ -669,7 +1167,7 @@ export function ratePlayingXI(
   }
 
   const grade =
-    overallScore >= 8.5
+    overallScore >= 8.4
       ? 'Championship Contender'
       : overallScore >= 7.2
       ? 'Playoff Favorite'
@@ -683,6 +1181,7 @@ export function ratePlayingXI(
     overallScore,
     grade,
     subScores,
+    criteriaScores,
     overseasInXi,
     hasKeeper: keepers.length > 0,
     bowlingOptionsCount: bowlingUnit.length,

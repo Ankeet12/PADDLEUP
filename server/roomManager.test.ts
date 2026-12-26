@@ -383,6 +383,10 @@ test('confirmPlayingXI syncs locked lineups and ratings server-side, auto-confir
   assert.equal(afterHost.confirmedLineups.MI.confirmedByName, 'Host');
   assert.equal(afterHost.confirmedLineups.MI.isCpuAuto, false);
   assert.ok(afterHost.confirmedLineups.MI.overallScore >= 1 && afterHost.confirmedLineups.MI.overallScore <= 10);
+  assert.ok(afterHost.confirmedLineups.MI.criteriaScores);
+  assert.equal(Object.keys(afterHost.confirmedLineups.MI.criteriaScores!).length, 9);
+  assert.ok(afterHost.confirmedLineups.RCB?.criteriaScores);
+  assert.equal(Object.keys(afterHost.confirmedLineups.RCB!.criteriaScores!).length, 9);
 
   // Re-confirming MI is permanently blocked
   assert.throws(

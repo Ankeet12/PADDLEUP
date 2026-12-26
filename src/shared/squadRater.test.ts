@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildMegaAuctionPool, buildMiniAuctionPool, buildRetainedPlayersMap } from './playerPool';
-import { ratePlayingXI, suggestBestPlayingXI } from './squadRater';
+import { EVALUATION_CRITERIA, ratePlayingXI, suggestBestPlayingXI } from './squadRater';
 
 test('Every player in Mega pool includes enriched career telemetry (roleTag, stats, formerFranchiseId on stars)', () => {
   const megaPool = buildMegaAuctionPool();
@@ -215,4 +215,64 @@ test('suggestBestPlayingXI picks distinct Batting-2nd and Bowling-2nd Impact Sub
     'Expected empty Impact slots to score <= filled dual Impact slots'
   );
 });
+
+test('EVALUATION_CRITERIA weights sum to 100% and match overallScore calculation across all 9 criteria', () => {
+  const totalWeight = EVALUATION_CRITERIA.reduce((sum, c) => sum + c.weight, 0);
+  assert.ok(Math.abs(totalWeight - 1.0) < 1e-6, `Expected weights to sum to 1.0, got ${totalWeight}`);
+  assert.equal(EVALUATION_CRITERIA.length, 9);
+
+  const retained = buildRetainedPlayersMap();
+  const mini = buildMiniAuctionPool();
+  const fullRoster = [
+    ...retained.MI,
+    ...mini.filter((p) => !p.isOverseas).slice(0, 6),
+    ...mini.filter((p) => p.isOverseas).slice(0, 3),
+  ];
+
+  const { xiIds, impactBatSecondId, impactBowlSecondId } = suggestBestPlayingXI(fullRoster, 4);
+  const byId = new Map(fullRoster.map((p) => [p.id, p]));
+  const xiPlayers = xiIds.map((id) => byId.get(id)!);
+  const batSub = impactBatSecondId ? byId.get(impactBatSecondId) ?? null : null;
+  const bowlSub = impactBowlSecondId ? byId.get(impactBowlSecondId) ?? null : null;
+
+  const report = ratePlayingXI(xiPlayers, batSub, bowlSub, fullRoster);
+  for (const c of EVALUATION_CRITERIA) {
+    const val = report.criteriaScores[c.key];
+    assert.ok(val >= 1 && val <= 10, `Expected ${c.key} in [1, 10], got ${val}`);
+  }
+
+  const expectedOverall =
+    Math.round(
+      Math.min(
+        10,
+        Math.max(
+          1,
+          EVALUATION_CRITERIA.reduce((sum, c) => sum + report.criteriaScores[c.key] * c.weight, 0)
+        )
+      ) * 10
+    ) / 10;
+  assert.equal(report.overallScore, expectedOverall);
+
+  // Stronger fullRoster bench increases benchStrength
+  const noExtraBenchReport = ratePlayingXI(xiPlayers, batSub, bowlSub, [
+    ...xiPlayers,
+    ...(batSub ? [batSub] : []),
+    ...(bowlSub ? [bowlSub] : []),
+  ]);
+  assert.ok(
+    report.criteriaScores.benchStrength > noExtraBenchReport.criteriaScores.benchStrength,
+    `Expected deep bench (${report.criteriaScores.benchStrength}) > empty bench (${noExtraBenchReport.criteriaScores.benchStrength})`
+  );
+
+  // MI core with Rohit/Hardik/Bumrah/SKY should score strongly on captaincy & big-match ability
+  assert.ok(
+    report.criteriaScores.captaincy >= 8.0,
+    `Expected high captaincy score for MI core, got ${report.criteriaScores.captaincy}`
+  );
+  assert.ok(
+    report.criteriaScores.bigMatchAbility >= 7.5,
+    `Expected high big-match ability for MI core, got ${report.criteriaScores.bigMatchAbility}`
+  );
+});
+
 

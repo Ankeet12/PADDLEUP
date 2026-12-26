@@ -156,6 +156,18 @@ export interface RtmState {
   usedRtm: boolean;
 }
 
+export interface CriteriaScores {
+  battingStrength: number;
+  bowlingStrength: number;
+  allRounders: number;
+  squadBalance: number;
+  iplProven: number;
+  impactPlayer: number;
+  benchStrength: number;
+  captaincy: number;
+  bigMatchAbility: number;
+}
+
 export interface ConfirmedLineup {
   franchiseId: FranchiseId;
   xiIds: string[];
@@ -169,6 +181,7 @@ export interface ConfirmedLineup {
     pedigree: number;
     balance: number;
   };
+  criteriaScores?: CriteriaScores;
   overseasInXi: number;
   hasKeeper: boolean;
   bowlingOptionsCount: number;

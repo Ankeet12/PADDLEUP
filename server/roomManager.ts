@@ -1525,7 +1525,7 @@ export class RoomManager {
     const xiPlayers = xiIds.map((id) => rosterById.get(id)!);
     const impactBat = batId ? rosterById.get(batId)! : null;
     const impactBowl = bowlId ? rosterById.get(bowlId)! : null;
-    const report = ratePlayingXI(xiPlayers, impactBat, impactBowl);
+    const report = ratePlayingXI(xiPlayers, impactBat, impactBowl, roster);
 
     room.confirmedLineups[payload.franchiseId] = {
       franchiseId: payload.franchiseId,
@@ -1535,6 +1535,7 @@ export class RoomManager {
       overallScore: report.overallScore,
       grade: report.grade,
       subScores: report.subScores,
+      criteriaScores: report.criteriaScores,
       overseasInXi: report.overseasInXi,
       hasKeeper: report.hasKeeper,
       bowlingOptionsCount: report.bowlingOptionsCount,
@@ -1585,7 +1586,7 @@ export class RoomManager {
       const bowlSub = suggested.impactBowlSecondId
         ? rosterById.get(suggested.impactBowlSecondId) ?? null
         : null;
-      const report = ratePlayingXI(xiPlayers, batSub, bowlSub);
+      const report = ratePlayingXI(xiPlayers, batSub, bowlSub, roster);
 
       room.confirmedLineups[fid] = {
         franchiseId: fid,
@@ -1595,6 +1596,7 @@ export class RoomManager {
         overallScore: report.overallScore,
         grade: report.grade,
         subScores: report.subScores,
+        criteriaScores: report.criteriaScores,
         overseasInXi: report.overseasInXi,
         hasKeeper: report.hasKeeper,
         bowlingOptionsCount: report.bowlingOptionsCount,
