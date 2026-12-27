@@ -342,6 +342,125 @@ export function getBattingPositionRank(p: AuctionPlayer): number {
   return 3.0;
 }
 
+// Curated compatible 1-indexed batting slot ranges [minSlot, maxSlot] for versatile
+// multi-position players and rigid specialists based on real IPL / T20 roles.
+const PLAYER_COMPATIBLE_SLOT_RANGES: Record<string, [number, number]> = {
+  // Multi-position versatile stars (zero penalty anywhere in their compatible range)
+  'sunil narine': [1, 9],
+  'jos buttler': [1, 6],
+  'kl rahul': [1, 5],
+  'rohit sharma': [1, 5],
+  'ab de villiers': [1, 6],
+  'shane watson': [1, 6],
+  'ben stokes': [1, 6],
+  'moeen ali': [1, 7],
+  'cameron green': [1, 6],
+  'marcus stoinis': [1, 7],
+  'mitchell marsh': [1, 5],
+  'travis head': [1, 5],
+  'abhishek sharma': [1, 6],
+  'venkatesh iyer': [1, 5],
+  'nitish rana': [1, 5],
+  'washington sundar': [1, 8],
+  'will jacks': [1, 5],
+  'rachin ravindra': [1, 5],
+  'glenn maxwell': [3, 7],
+  'hardik pandya': [4, 7],
+  'kieron pollard': [4, 8],
+  'andre russell': [4, 8],
+  'ravindra jadeja': [4, 8],
+  'axar patel': [4, 8],
+  'krunal pandya': [4, 8],
+  'ravichandran ashwin': [4, 9],
+  'liam livingstone': [3, 7],
+  'sam curran': [3, 8],
+  'glenn phillips': [3, 7],
+  'daryl mitchell': [2, 6],
+  'tristan stubbs': [3, 7],
+  'nitish kumar reddy': [3, 7],
+  'riyan parag': [3, 7],
+  'ayush badoni': [3, 7],
+  'tilak varma': [2, 5],
+  'sanju samson': [1, 4],
+  'ishan kishan': [1, 4],
+  'shubman gill': [1, 4],
+  'sai sudharsan': [1, 4],
+  'suresh raina': [2, 5],
+  'rishabh pant': [3, 6],
+  'heinrich klaasen': [3, 6],
+  'nicholas pooran': [3, 6],
+  'shivam dube': [3, 6],
+  'yuvraj singh': [3, 6],
+  'dinesh karthik': [4, 7],
+  'shashank singh': [4, 7],
+  'shimron hetmyer': [4, 7],
+  'rovman powell': [4, 8],
+  'jitesh sharma': [4, 7],
+  'dhruv jurel': [4, 7],
+  'wanindu hasaranga': [5, 9],
+  'dwayne bravo': [5, 9],
+  'rahul tewatia': [5, 8],
+  'ashutosh sharma': [5, 8],
+  'tim david': [5, 8],
+  'ms dhoni': [5, 8],
+  'david miller': [4, 7],
+  'rinku singh': [4, 7],
+  'shreyas iyer': [3, 5],
+  'suryakumar yadav': [3, 5],
+  'virat kohli': [1, 3],
+  'faf du plessis': [1, 3],
+  'quinton de kock': [1, 3],
+  'phil salt': [1, 3],
+  'devon conway': [1, 3],
+  'ruturaj gaikwad': [1, 3],
+  'brendon mccullum': [1, 3],
+  'gautam gambhir': [1, 3],
+  'jake fraser-mcgurk': [1, 3],
+  // Pure specialist openers (must be penalized if pushed down the order!)
+  'virender sehwag': [1, 2],
+  'chris gayle': [1, 2],
+  'david warner': [1, 2],
+  'shikhar dhawan': [1, 2],
+  'adam gilchrist': [1, 2],
+  'sachin tendulkar': [1, 2],
+  'matthew hayden': [1, 2],
+  'prithvi shaw': [1, 2],
+  'yashasvi jaiswal': [1, 2],
+  // Lower-order bowlers / tailenders
+  'rashid khan': [6, 10],
+  'shardul thakur': [6, 10],
+  'marco jansen': [6, 10],
+  'deepak chahar': [7, 10],
+  'pat cummins': [7, 11],
+  'harbhajan singh': [7, 11],
+  'mitchell starc': [8, 11],
+  'jasprit bumrah': [9, 11],
+};
+
+export function getCompatibleBattingSlotRange(p: AuctionPlayer): [number, number] {
+  const key = p.name.trim().toLowerCase();
+  if (PLAYER_COMPATIBLE_SLOT_RANGES[key]) {
+    return PLAYER_COMPATIBLE_SLOT_RANGES[key];
+  }
+  const cat = getBattingSlotCategory(p);
+  switch (cat) {
+    case 'OPENER':
+      return [1, 2];
+    case 'FLEX_OPENER':
+      return [1, 4];
+    case 'TOP_ORDER':
+      return [1, 4];
+    case 'MIDDLE_ORDER':
+      return [2, 6];
+    case 'FINISHER':
+      return [4, 8];
+    case 'LOWER_MIDDLE':
+      return [5, 9];
+    case 'LOWER_ORDER':
+      return [7, 11];
+  }
+}
+
 function isPaceBowler(p: AuctionPlayer): boolean {
   return (p.role === 'BOWL' || p.role === 'AR') && /fast|medium/i.test(p.bowlingStyle);
 }
@@ -773,9 +892,32 @@ export function ratePlayingXI(
   const hasLhb = xiPlayers.some((p) => p.battingStyle === 'LHB');
   const hasRhb = xiPlayers.some((p) => p.battingStyle === 'RHB');
 
+  // Evaluate batting-order compatibility: zero penalty for players placed inside their
+  // compatible IPL slot range (e.g. Sunil Narine #1–#9, Jos Buttler #1–#6), while penalizing
+  // unrealistic specialist mismatches (e.g. Virender Sehwag at #8 or David Miller at #1).
+  const outOfPositionPlayers: Array<{
+    player: AuctionPlayer;
+    slot: number;
+    minSlot: number;
+    maxSlot: number;
+    distance: number;
+    penalty: number;
+  }> = [];
+  if (xiPlayers.length >= 6) {
+    xiPlayers.forEach((p, idx) => {
+      const slot = idx + 1;
+      const [minSlot, maxSlot] = getCompatibleBattingSlotRange(p);
+      const distance = slot < minSlot ? minSlot - slot : slot > maxSlot ? slot - maxSlot : 0;
+      if (distance > 0) {
+        const penalty = Math.min(0.95, 0.22 + (distance - 1) * 0.16);
+        outOfPositionPlayers.push({ player: p, slot, minSlot, maxSlot, distance, penalty });
+      }
+    });
+  }
+  const totalPositionPenalty = outOfPositionPlayers.reduce((sum, item) => sum + item.penalty, 0);
+
   // 1. Batting strength (20%): Overall quality, explosive hitting, finishing and batting depth
-  // Position-agnostic: neglects a player's listed/common battingPosition tag so versatile players
-  // (e.g. Sunil Narine opening vs batting lower order) are rated fairly on actual capability.
+  // Allows flexible placement for compatible versatile players while penalizing extreme mismatches.
   const batImpactIsHitter =
     Boolean(impactBat) &&
     (impactBat!.role === 'BAT' || impactBat!.role === 'AR' || impactBat!.role === 'WK');
@@ -809,7 +951,7 @@ export function ratePlayingXI(
     (p) => (p.role === 'BAT' || p.role === 'WK' || p.role === 'AR') && (p.strikeRate ?? 130) >= 142
   ).length;
 
-  const battingStrengthRaw =
+  const battingStrengthBase =
     (2.3 +
       Math.min(2.6, battingUnitCount * 0.34) +
       Math.min(1.6, avgBatQuality / 46) +
@@ -819,6 +961,8 @@ export function ratePlayingXI(
       Math.min(0.75, eliteFinisherCount * 0.24) +
       (hasLhb && hasRhb ? 0.25 : 0)) *
     xiScale;
+  const battingStrengthRaw =
+    Math.min(10, battingStrengthBase) - Math.min(1.6, totalPositionPenalty * 0.65) * xiScale;
 
   // 2. Bowling strength (20%): Pace, spin, death bowling, powerplay bowling and wicket-taking
   const bowlingUnit = effectiveSquad.filter((p) => p.role === 'BOWL' || p.role === 'AR');
@@ -890,12 +1034,15 @@ export function ratePlayingXI(
   if (battersAndWks.length < 3) squadBalanceRaw -= (3 - battersAndWks.length) * 1.15;
   if (!hasPace) squadBalanceRaw -= 1.2;
   if (!hasSpin) squadBalanceRaw -= 1.2;
-  const hasIllegalOverseasSub = overseasInXi >= 4 && impactSubs.some((p) => p.isOverseas);
-  if (hasIllegalOverseasSub) squadBalanceRaw -= 0.9;
   if (hasLhb && hasRhb) squadBalanceRaw += 0.5;
   else squadBalanceRaw -= 0.7;
   if (allRounders.length >= 2) squadBalanceRaw += 0.25;
   if (hasPace && hasSpin && hasLeftArm) squadBalanceRaw += 0.2;
+  const hasIllegalOverseasSub = overseasInXi >= 4 && impactSubs.some((p) => p.isOverseas);
+  if (hasIllegalOverseasSub) squadBalanceRaw -= 0.9;
+  if (totalPositionPenalty > 0) {
+    squadBalanceRaw = Math.min(10, squadBalanceRaw) - Math.min(2.4, totalPositionPenalty);
+  }
 
   // 5. IPL proven performance (10%): Players' actual IPL records, consistency and experience
   const avgCaps =
@@ -1098,6 +1245,14 @@ export function ratePlayingXI(
 
   if (xiPlayers.length < 11) {
     weaknesses.push(`XI is short by ${11 - xiPlayers.length} player(s)`);
+  }
+  if (outOfPositionPlayers.length > 0) {
+    const desc = [...outOfPositionPlayers]
+      .sort((a, b) => b.distance - a.distance)
+      .slice(0, 3)
+      .map((item) => `${item.player.name} at #${item.slot} (best #${item.minSlot}–#${item.maxSlot})`)
+      .join(', ');
+    weaknesses.push(`Out-of-position batting order: ${desc}`);
   }
   if (keepers.length === 0) {
     weaknesses.push('No dedicated wicketkeeper selected in Starting XI');

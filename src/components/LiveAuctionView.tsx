@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  Box,
   Check,
   Download,
   Eye,
@@ -8,6 +9,8 @@ import {
   Gavel,
   Link2,
   MessageSquare,
+  Mic,
+  MicOff,
   Pause,
   Play,
   Plus,
@@ -48,6 +51,27 @@ import { FinalLeaderboard } from './FinalLeaderboard';
 import { FranchiseCrest } from './FranchiseCrest';
 import { PlayingXIBuilder } from './PlayingXIBuilder';
 import { TradeCenterPanel } from './TradeCenterPanel';
+import { AuctionBallroom3D } from './auction3d/AuctionBallroom3D';
+import {
+  computeTableSlotsForCount,
+  getActiveFranchiseIds,
+} from './auction3d/tableLayout';
+import { auctioneerVoice } from '../utils/auctioneerVoice';
+import {
+  buildAcceleratedLine,
+  buildBidCallLine,
+  buildBigDecisionLine,
+  buildBiddingWarLine,
+  buildBudgetWarningLine,
+  buildCountdownLine,
+  buildHammerLine,
+  buildHesitationPromptLine,
+  buildIntroLine,
+  buildPlayerRevealLine,
+  buildRtmLine,
+  buildSetTransitionLine,
+  checkBidMilestone,
+} from '../utils/auctioneerVoiceLogic';
 
 interface LiveAuctionViewProps {
   room: RoomSnapshot;
@@ -144,9 +168,11 @@ export function LiveAuctionView({
   const [unreadTradeCount, setUnreadTradeCount] = useState(0);
   const [tradePopup, setTradePopup] = useState<BidFeedEvent | null>(null);
   const [muted, setMuted] = useState(soundFx.muted);
+  const [voiceEnabled, setVoiceEnabled] = useState(() => auctioneerVoice.isEnabled());
   const [linkCopied, setLinkCopied] = useState(false);
   const [shareOrigin, setShareOrigin] = useState<string | null>(null);
   const [showRestartConfirm, setShowRestartConfirm] = useState(false);
+  const [stageMode, setStageMode] = useState<'3d' | 'cinema' | 'classic'>('3d');
 
   useEffect(() => {
     let active = true;
@@ -183,6 +209,8 @@ export function LiveAuctionView({
 
   const barRef = useRef<HTMLDivElement | null>(null);
   const timerLabelRef = useRef<HTMLSpanElement | null>(null);
+  const cinemaBarRef = useRef<HTMLDivElement | null>(null);
+  const cinemaTimerLabelRef = useRef<HTMLSpanElement | null>(null);
   const chatInputRef = useRef<HTMLInputElement | null>(null);
   const seenChatIdsRef = useRef<Set<string> | null>(null);
   const seenTradeIdsRef = useRef<Set<string> | null>(null);
@@ -192,6 +220,18 @@ export function LiveAuctionView({
   const prevPhaseRef = useRef<string>(room.phase);
   const prevAcceleratedRef = useRef<boolean>(room.isAcceleratedRound);
   const lastTickSecRef = useRef<number | null>(null);
+  const spokenIntroRef = useRef<boolean>(false);
+  const prevSetNumRef = useRef<number | null>(room.currentPlayer?.setNumber ?? null);
+  const prevPlayerIdRef = useRef<string | null>(null);
+  const prevBidderRef = useRef<FranchiseId | null>(room.highestBidderFranchiseId);
+  const seenBiddersRef = useRef<Set<FranchiseId>>(new Set());
+  const bidCountForPlayerRef = useRef<number>(0);
+  const spokeBiddingWarRef = useRef<boolean>(false);
+  const spokeBigDecisionRef = useRef<boolean>(false);
+  const countdownBucketsSpokenRef = useRef<Set<number>>(new Set());
+  const prevRtmKeyRef = useRef<string | null>(null);
+  const hesitationTimerRef = useRef<number | null>(null);
+  const variantCounterRef = useRef<number>(0);
 
   const isHost = room.hostClientId === clientId;
   const currentPlayer = room.currentPlayer;
@@ -309,33 +349,180 @@ export function LiveAuctionView({
     clockOffsetRef.current = Date.now() - room.serverNowMs;
   }, [room.serverNowMs]);
 
-  // Trigger Web Audio feedback on bid, RTM, accelerated toggle & hammer transitions
+  // Cleanup voice & hesitation timer when leaving Live Auction view
   useEffect(() => {
-    if (
-      room.currentBidCr !== null &&
-      room.currentBidCr !== prevBidRef.current &&
-      room.phase === 'LIVE'
-    ) {
-      soundFx.playBid();
-      lastTickSecRef.current = null;
-    }
-    prevBidRef.current = room.currentBidCr;
-  }, [room.currentBidCr, room.phase]);
+    return () => {
+      if (hesitationTimerRef.current !== null) {
+        window.clearTimeout(hesitationTimerRef.current);
+        hesitationTimerRef.current = null;
+      }
+      auctioneerVoice.cancel();
+    };
+  }, []);
 
+  // 1. Intro & Set Transitions
   useEffect(() => {
-    if (room.phase === 'RTM_DECISION' && prevPhaseRef.current !== 'RTM_DECISION') {
-      soundFx.playRtmAlert();
+    if (room.phase === 'COMPLETED') {
+      auctioneerVoice.cancel();
+      return;
     }
-    prevPhaseRef.current = room.phase;
+    if (!spokenIntroRef.current && (room.phase === 'LIVE' || room.phase === 'PAUSED')) {
+      spokenIntroRef.current = true;
+      auctioneerVoice.speak(buildIntroLine());
+    }
   }, [room.phase]);
 
+  // 2. Player Reveal & Set Transitions (resets per-player bid & countdown memory)
+  useEffect(() => {
+    const p = room.currentPlayer;
+    if (!p) return;
+    if (p.id === prevPlayerIdRef.current) return;
+    const isVeryFirst = prevPlayerIdRef.current === null;
+    prevPlayerIdRef.current = p.id;
+
+    seenBiddersRef.current = new Set();
+    bidCountForPlayerRef.current = 0;
+    spokeBiddingWarRef.current = false;
+    spokeBigDecisionRef.current = false;
+    countdownBucketsSpokenRef.current = new Set();
+    prevBidderRef.current = null;
+    if (hesitationTimerRef.current !== null) {
+      window.clearTimeout(hesitationTimerRef.current);
+      hesitationTimerRef.current = null;
+    }
+
+    const setChanged =
+      prevSetNumRef.current !== null && p.setNumber !== prevSetNumRef.current;
+    prevSetNumRef.current = p.setNumber;
+
+    if (room.phase === 'LIVE' || room.phase === 'PAUSED') {
+      if (setChanged) {
+        auctioneerVoice.speak(buildSetTransitionLine(p.setName));
+      } else if (!isVeryFirst) {
+        variantCounterRef.current += 1;
+        auctioneerVoice.speak(buildPlayerRevealLine(p, variantCounterRef.current));
+      } else {
+        // After brief intro pause, announce the opening player on the podium
+        const revealPlayer = p;
+        const timer = window.setTimeout(() => {
+          if (prevPlayerIdRef.current === revealPlayer.id) {
+            auctioneerVoice.speak(buildPlayerRevealLine(revealPlayer, 0));
+          }
+        }, 2800);
+        return () => window.clearTimeout(timer);
+      }
+    }
+  }, [room.currentPlayer, room.phase]);
+
+  // Trigger Web Audio + Modular Auctioneer Voice on active bids, milestones, spatial cues & hesitation
+  useEffect(() => {
+    const curBid = room.currentBidCr;
+    const curBidder = room.highestBidderFranchiseId;
+    if (curBid !== null && curBid !== prevBidRef.current && room.phase === 'LIVE' && curBidder) {
+      soundFx.playBid();
+      lastTickSecRef.current = null;
+      countdownBucketsSpokenRef.current = new Set();
+
+      const prevBid = prevBidRef.current;
+      const prevBidder = prevBidderRef.current;
+      const myFid = me?.franchiseId ?? null;
+      const wasJustOutbidByThis = Boolean(myFid && prevBidder === myFid && curBidder !== myFid);
+
+      const wasNewBidder = !seenBiddersRef.current.has(curBidder);
+      seenBiddersRef.current.add(curBidder);
+      const isNewThirdBidder = wasNewBidder && seenBiddersRef.current.size === 3;
+      bidCountForPlayerRef.current += 1;
+
+      if (hesitationTimerRef.current !== null) {
+        window.clearTimeout(hesitationTimerRef.current);
+        hesitationTimerRef.current = null;
+      }
+
+      // Compute exact live 3D table X coordinate for spatial cue ("On my left" / "On my right")
+      const activeIds = getActiveFranchiseIds(room);
+      const slots = computeTableSlotsForCount(activeIds.length);
+      const tableIdx = activeIds.indexOf(curBidder);
+      const tableX = tableIdx >= 0 && slots[tableIdx] ? slots[tableIdx].x : null;
+
+      const milestone = checkBidMilestone(prevBid, curBid);
+      const nextRequired = room.currentPlayer
+        ? getRequiredBidAmount(curBid, room.currentPlayer.basePriceCr)
+        : curBid;
+
+      const bidderState = room.franchises[curBidder];
+      const isPurseTight = Boolean(bidderState && bidderState.purseRemainingCr <= Math.max(10, nextRequired * 1.35));
+
+      if (milestone) {
+        auctioneerVoice.speak(milestone);
+      } else if (bidCountForPlayerRef.current >= 7 && !spokeBiddingWarRef.current) {
+        spokeBiddingWarRef.current = true;
+        auctioneerVoice.speak(buildBiddingWarLine());
+      } else if (isPurseTight && !spokeBigDecisionRef.current) {
+        spokeBigDecisionRef.current = true;
+        auctioneerVoice.speak(buildBigDecisionLine());
+      } else {
+        auctioneerVoice.speak(
+          buildBidCallLine({
+            bidderFranchiseId: curBidder,
+            bidCr: curBid,
+            nextBidCr: nextRequired,
+            myFranchiseId: myFid,
+            wasJustOutbidByThis,
+            isNewThirdBidder,
+            tableX,
+            bidCountForPlayer: bidCountForPlayerRef.current,
+            useSpatialCue: bidCountForPlayerRef.current % 3 === 0,
+          })
+        );
+      }
+
+      // If the human player was just outbid, prompt them after 3.2s of hesitation
+      if (wasJustOutbidByThis) {
+        const snapshotPlayerId = room.currentPlayer?.id;
+        hesitationTimerRef.current = window.setTimeout(() => {
+          hesitationTimerRef.current = null;
+          if (
+            prevPlayerIdRef.current === snapshotPlayerId &&
+            prevBidderRef.current !== myFid &&
+            prevPhaseRef.current === 'LIVE'
+          ) {
+            auctioneerVoice.speak(buildHesitationPromptLine());
+          }
+        }, 3200);
+      }
+
+      prevBidderRef.current = curBidder;
+    }
+    prevBidRef.current = curBid;
+  }, [room.currentBidCr, room.highestBidderFranchiseId, room.phase, room.currentPlayer, me?.franchiseId, room]);
+
+  // 6. RTM Voice Cues
+  useEffect(() => {
+    if (room.phase === 'RTM_DECISION' && room.rtmState) {
+      const rtmKey = `${room.rtmState.playerId}:${room.rtmState.step}`;
+      if (rtmKey !== prevRtmKeyRef.current) {
+        prevRtmKeyRef.current = rtmKey;
+        if (prevPhaseRef.current !== 'RTM_DECISION') {
+          soundFx.playRtmAlert();
+        }
+        auctioneerVoice.speak(buildRtmLine(room.rtmState));
+      }
+    } else {
+      prevRtmKeyRef.current = null;
+    }
+    prevPhaseRef.current = room.phase;
+  }, [room.phase, room.rtmState]);
+
+  // Accelerated Round Voice Cue
   useEffect(() => {
     if (room.isAcceleratedRound && !prevAcceleratedRef.current) {
       soundFx.playAcceleratedCue();
+      auctioneerVoice.speak(buildAcceleratedLine());
     }
     prevAcceleratedRef.current = room.isAcceleratedRound;
   }, [room.isAcceleratedRound]);
 
+  // 5. Hammer Sold / Unsold / RTM Exercised Voice Cue
   useEffect(() => {
     if (
       room.phase === 'HAMMER_RESULT' &&
@@ -343,13 +530,25 @@ export function LiveAuctionView({
       room.lastHammerResult.playerId !== prevHammerIdRef.current
     ) {
       prevHammerIdRef.current = room.lastHammerResult.playerId;
+      if (hesitationTimerRef.current !== null) {
+        window.clearTimeout(hesitationTimerRef.current);
+        hesitationTimerRef.current = null;
+      }
       if (room.lastHammerResult.status === 'SOLD') {
         soundFx.playSold();
       } else {
         soundFx.playUnsold();
       }
+      auctioneerVoice.speak(buildHammerLine(room.lastHammerResult));
     }
   }, [room.phase, room.lastHammerResult]);
+
+  // 6b. Budget / Purse Warning Flavor Voice Cue
+  useEffect(() => {
+    if (serverError && /purse|budget|insufficient|afford|reserve/i.test(serverError)) {
+      auctioneerVoice.speak(buildBudgetWarningLine());
+    }
+  }, [serverError]);
 
   // Smooth 60fps progress bar, timer readout & final 3s countdown ticks
   useEffect(() => {
@@ -368,20 +567,43 @@ export function LiveAuctionView({
       }
       const ratio = Math.max(0, Math.min(1, remMs / totalMs));
 
+      const barColor =
+        room.phase === 'RTM_DECISION'
+          ? '#38BDF8'
+          : remMs <= 3500 && room.phase === 'LIVE'
+          ? '#F43F5E'
+          : room.phase === 'PAUSED'
+          ? '#64748B'
+          : '#F59E0B';
+      const formattedTime = `${(remMs / 1000).toFixed(1)}s`;
+
       if (barRef.current) {
         barRef.current.style.transform = `scaleX(${ratio})`;
-        if (room.phase === 'RTM_DECISION') {
-          barRef.current.style.backgroundColor = '#38BDF8';
-        } else if (remMs <= 3500 && room.phase === 'LIVE') {
-          barRef.current.style.backgroundColor = '#F43F5E';
-        } else if (room.phase === 'PAUSED') {
-          barRef.current.style.backgroundColor = '#64748B';
-        } else {
-          barRef.current.style.backgroundColor = '#F59E0B';
-        }
+        barRef.current.style.backgroundColor = barColor;
       }
       if (timerLabelRef.current) {
-        timerLabelRef.current.textContent = `${(remMs / 1000).toFixed(1)}s`;
+        timerLabelRef.current.textContent = formattedTime;
+      }
+      if (cinemaBarRef.current) {
+        cinemaBarRef.current.style.transform = `scaleX(${ratio})`;
+        cinemaBarRef.current.style.backgroundColor = barColor;
+      }
+      if (cinemaTimerLabelRef.current) {
+        cinemaTimerLabelRef.current.textContent = formattedTime;
+      }
+
+      if (room.phase === 'LIVE' && remMs <= 5150 && remMs > 300) {
+        if (remMs <= 1250 && !countdownBucketsSpokenRef.current.has(1)) {
+          countdownBucketsSpokenRef.current.add(1);
+          auctioneerVoice.speak(buildCountdownLine(1));
+        } else if (remMs <= 3150 && remMs > 1250 && !countdownBucketsSpokenRef.current.has(3)) {
+          countdownBucketsSpokenRef.current.add(3);
+          auctioneerVoice.speak(buildCountdownLine(3));
+        } else if (remMs <= 5150 && remMs > 3150 && !countdownBucketsSpokenRef.current.has(5)) {
+          countdownBucketsSpokenRef.current.add(5);
+          variantCounterRef.current += 1;
+          auctioneerVoice.speak(buildCountdownLine(5, variantCounterRef.current));
+        }
       }
 
       if (room.phase === 'LIVE' && remMs <= 3150 && remMs > 200) {
@@ -472,8 +694,21 @@ export function LiveAuctionView({
   const toggleSound = () => {
     soundFx.muted = !soundFx.muted;
     setMuted(soundFx.muted);
-    if (!soundFx.muted) {
+    if (soundFx.muted) {
+      auctioneerVoice.cancel();
+    } else {
       soundFx.unlock();
+      auctioneerVoice.unlock();
+    }
+  };
+
+  const toggleVoice = () => {
+    const next = !voiceEnabled;
+    setVoiceEnabled(next);
+    auctioneerVoice.setEnabled(next);
+    if (next) {
+      soundFx.unlock();
+      auctioneerVoice.unlock();
     }
   };
 
@@ -929,9 +1164,49 @@ export function LiveAuctionView({
             type="button"
             onClick={toggleSound}
             aria-label={muted ? 'Unmute auction sounds' : 'Mute auction sounds'}
+            title={muted ? 'Unmute all auction audio' : 'Mute all auction audio'}
             className="cursor-pointer rounded-lg border border-slate-700 bg-[#0B111E] p-2 text-slate-300 transition-colors hover:text-white"
           >
             {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            data-testid="toggle-voice-btn"
+            onClick={toggleVoice}
+            aria-label={voiceEnabled ? 'Mute auctioneer voice' : 'Enable auctioneer voice'}
+            title={
+              voiceEnabled
+                ? 'Auctioneer Voice On (click to mute speech)'
+                : 'Auctioneer Voice Off (click to enable live voice)'
+            }
+            className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors ${
+              voiceEnabled && !muted
+                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                : 'border-slate-700 bg-[#0B111E] text-slate-400 hover:text-white'
+            }`}
+          >
+            {voiceEnabled && !muted ? (
+              <Mic className="h-3.5 w-3.5" />
+            ) : (
+              <MicOff className="h-3.5 w-3.5" />
+            )}
+            <span>{voiceEnabled && !muted ? 'Voice' : 'Muted'}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="toggle-3d-stage-btn"
+            onClick={() => setStageMode((m) => (m === 'classic' ? '3d' : 'classic'))}
+            title={stageMode === 'classic' ? 'Show 3D Auction Hall' : 'Hide 3D Auction Hall'}
+            className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors ${
+              stageMode !== 'classic'
+                ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                : 'border-slate-700 bg-[#0B111E] text-slate-300 hover:border-amber-500 hover:text-white'
+            }`}
+          >
+            <Box className="h-3.5 w-3.5" />
+            <span>{stageMode === 'classic' ? '3D Hall' : '3D On'}</span>
           </button>
 
           {(!me?.isSpectator || isHost) && (
@@ -1057,43 +1332,437 @@ export function LiveAuctionView({
         </div>
       )}
 
-      {/* Main 12-Col Auction War Room */}
-      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Center Auction Block (7 cols) */}
-        <div className="lg:col-span-7 space-y-5">
-          {currentPlayer && (
-            <section className="relative overflow-hidden rounded-xl border border-slate-800 bg-[#131C2E] p-6">
-              {/* Countdown Progress Bar */}
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-400">
-                  {room.phase === 'PAUSED'
-                    ? 'Auction Paused'
-                    : room.phase === 'RTM_DECISION'
-                    ? 'Right to Match (RTM) Clock'
-                    : room.phase === 'HAMMER_RESULT'
-                    ? 'Hammer Dropped'
-                    : room.isAcceleratedRound
-                    ? 'Custom Nomination Clock'
-                    : 'Live Bidding Clock'}
-                </span>
-                <span
-                  ref={timerLabelRef}
-                  data-testid="auction-timer"
-                  className="font-mono text-sm font-bold tabular-nums text-amber-400"
-                >
-                  {(room.timerRemainingMs / 1000).toFixed(1)}s
-                </span>
-              </div>
-              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                <div
-                  ref={barRef}
-                  className="h-full w-full origin-left bg-amber-500 transition-colors duration-150"
-                  style={{ transform: 'scaleX(1)' }}
-                />
+      {(() => {
+        const isCinema = stageMode === 'cinema';
+        const stageBidDock = currentPlayer ? (
+          <div
+            data-testid="stage-bid-dock"
+            className="relative border-t border-slate-800 bg-[#0B111E]"
+          >
+            {/* Synced 60fps hairline countdown progress strip */}
+            <div className="h-[3px] w-full overflow-hidden bg-slate-800/90">
+              <div
+                ref={cinemaBarRef}
+                className="h-full w-full origin-left bg-amber-500 transition-colors duration-150"
+                style={{ transform: 'scaleX(1)' }}
+              />
+            </div>
+
+            <div
+              className={`flex flex-col gap-2.5 px-4 py-2.5 ${
+                isCinema ? 'lg:flex-row lg:items-center lg:justify-between' : ''
+              }`}
+            >
+              {/* Player identity, live countdown & current highest bid */}
+              <div
+                className={`flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 ${
+                  isCinema ? 'lg:justify-start' : ''
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                    <span className="font-semibold text-amber-400">
+                      Set {currentPlayer.setNumber}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{currentPlayer.isOverseas ? currentPlayer.country : 'India'}</span>
+                    {currentPlayer.formerFranchiseId && room.rtmCardsPerTeam > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-semibold text-sky-400">
+                          Former {currentPlayer.formerFranchiseId}
+                        </span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span
+                      ref={cinemaTimerLabelRef}
+                      data-testid="auction-timer"
+                      className="font-mono font-bold tabular-nums text-amber-300"
+                    >
+                      {(room.timerRemainingMs / 1000).toFixed(1)}s
+                    </span>
+                    {room.phase === 'PAUSED' && (
+                      <span className="rounded bg-slate-700/80 px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
+                        Paused
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className={`truncate font-extrabold tracking-tight text-white ${
+                      isCinema ? 'text-lg sm:text-xl' : 'text-lg'
+                    }`}
+                    style={{ fontFamily: 'var(--font-display)' }}
+                  >
+                    {currentPlayer.name}
+                  </div>
+                </div>
+
+                <div className="hidden h-9 w-px bg-slate-800 sm:block" />
+
+                <div className="flex items-center gap-2">
+                  <div className="text-right sm:text-left">
+                    <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                      {room.phase === 'RTM_DECISION'
+                        ? 'RTM Bid'
+                        : room.currentBidCr === null
+                        ? 'Base Price'
+                        : 'Highest Bid'}
+                    </div>
+                    <div
+                      data-testid="current-bid-amount"
+                      className="font-mono text-xl font-extrabold leading-tight tabular-nums text-amber-400"
+                    >
+                      {formatCr(
+                        room.phase === 'RTM_DECISION' && room.rtmState
+                          ? room.rtmState.currentBidCr
+                          : room.currentBidCr ?? currentPlayer.basePriceCr
+                      )}
+                    </div>
+                  </div>
+                  {room.highestBidderFranchiseId ? (
+                    <div className="flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#131C2E] px-2 py-1">
+                      <FranchiseCrest
+                        franchiseId={room.highestBidderFranchiseId}
+                        size="sm"
+                      />
+                      <span className="font-mono text-[11px] font-bold text-white">
+                        {FRANCHISE_MAP[room.highestBidderFranchiseId].shortName}
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-slate-500">No bids</span>
+                  )}
+                </div>
               </div>
 
-              {/* Player Identity & Cricket Profile */}
-              <div className="mt-6 flex flex-col justify-between gap-6 sm:flex-row sm:items-start">
+              {/* Direct live bidding, RTM & hammer controls right on the 3D stage frame */}
+              <div
+                className={`flex flex-wrap items-center gap-2 ${
+                  isCinema ? 'lg:shrink-0' : 'w-full'
+                }`}
+              >
+                {room.phase === 'RTM_DECISION' && room.rtmState ? (
+                  (() => {
+                    const rtm = room.rtmState;
+                    const myFid = myFranchise?.franchiseId;
+                    if (rtm.step === 'ASK_RTM' && myFid === rtm.formerFranchiseId) {
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="rtm-use-btn"
+                            onClick={() => {
+                              soundFx.unlock();
+                              onRespondRtm('USE_RTM');
+                            }}
+                            className="flex-1 cursor-pointer whitespace-nowrap rounded-lg bg-sky-400 px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-sky-300"
+                          >
+                            Use RTM · {formatCr(rtm.currentBidCr)}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="rtm-decline-btn"
+                            onClick={() => onRespondRtm('DECLINE_RTM')}
+                            className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#131C2E] px-3.5 py-2 text-xs font-semibold text-slate-200 hover:border-slate-500"
+                          >
+                            Decline
+                          </button>
+                        </>
+                      );
+                    }
+                    if (
+                      rtm.step === 'COUNTER_RAISE' &&
+                      myFid === rtm.highestBidderFranchiseId
+                    ) {
+                      const nextRaise = getRequiredBidAmount(
+                        rtm.currentBidCr,
+                        currentPlayer.basePriceCr
+                      );
+                      const bigRaise = roundCr(rtm.currentBidCr + 1.0);
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="rtm-raise-btn"
+                            onClick={() => {
+                              soundFx.unlock();
+                              onRespondRtm('RAISE_BID', nextRaise);
+                            }}
+                            className="flex-1 cursor-pointer whitespace-nowrap rounded-lg bg-amber-500 px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-400"
+                          >
+                            Raise · {formatCr(nextRaise)}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              soundFx.unlock();
+                              onRespondRtm('RAISE_BID', bigRaise);
+                            }}
+                            className="cursor-pointer whitespace-nowrap rounded-lg border border-amber-500/60 bg-[#131C2E] px-3 py-2 font-mono text-xs font-bold text-amber-300 hover:bg-amber-500/15"
+                          >
+                            +₹1 Cr · {formatCr(bigRaise)}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="rtm-keep-btn"
+                            onClick={() => onRespondRtm('KEEP_BID')}
+                            className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#131C2E] px-3 py-2 text-xs font-semibold text-slate-200 hover:border-slate-500"
+                          >
+                            Keep {formatCr(rtm.currentBidCr)}
+                          </button>
+                        </>
+                      );
+                    }
+                    if (rtm.step === 'FINAL_MATCH' && myFid === rtm.formerFranchiseId) {
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="rtm-match-final-btn"
+                            onClick={() => {
+                              soundFx.unlock();
+                              onRespondRtm('MATCH_RTM');
+                            }}
+                            className="flex-1 cursor-pointer whitespace-nowrap rounded-lg bg-emerald-500 px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
+                          >
+                            Match · {formatCr(rtm.currentBidCr)}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="rtm-fold-btn"
+                            onClick={() => onRespondRtm('DECLINE_MATCH')}
+                            className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#131C2E] px-3 py-2 text-xs font-semibold text-slate-200 hover:border-slate-500"
+                          >
+                            Fold RTM
+                          </button>
+                        </>
+                      );
+                    }
+                    const waitingFid =
+                      rtm.step === 'COUNTER_RAISE'
+                        ? rtm.highestBidderFranchiseId
+                        : rtm.formerFranchiseId;
+                    return (
+                      <span className="rounded-lg border border-sky-500/40 bg-sky-950/40 px-3 py-2 text-xs font-semibold text-sky-300">
+                        Waiting for {FRANCHISE_MAP[waitingFid].shortName} RTM decision...
+                      </span>
+                    );
+                  })()
+                ) : room.phase === 'HAMMER_RESULT' && room.lastHammerResult ? (
+                  <div className="flex w-full items-center justify-between gap-2 sm:w-auto">
+                    <span
+                      className={`rounded-lg border px-3 py-2 text-xs font-extrabold ${
+                        room.lastHammerResult.status === 'SOLD'
+                          ? 'border-emerald-500/50 bg-emerald-950/60 text-emerald-300'
+                          : 'border-slate-700 bg-slate-900 text-slate-300'
+                      }`}
+                    >
+                      {room.lastHammerResult.status === 'SOLD'
+                        ? `${room.lastHammerResult.rtmUsed ? 'RTM · ' : 'SOLD · '}${FRANCHISE_MAP[room.lastHammerResult.franchiseId!].shortName} · ${formatCr(room.lastHammerResult.priceCr!)}`
+                        : 'UNSOLD'}
+                    </span>
+                    {isHost && (
+                      <button
+                        type="button"
+                        data-testid="hammer-rebid-btn"
+                        onClick={() => onRebidPlayer(room.lastHammerResult!.playerId)}
+                        className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-amber-500/60 bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500 hover:text-slate-950"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Rebid
+                      </button>
+                    )}
+                  </div>
+                ) : myFranchise ? (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="primary-bid-btn"
+                      disabled={!bidCheck.allowed || room.phase !== 'LIVE'}
+                      onClick={() => {
+                        soundFx.unlock();
+                        onPlaceBid();
+                      }}
+                      className={`inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 sm:text-sm ${
+                        isCinema ? '' : 'min-w-[170px] flex-1'
+                      }`}
+                    >
+                      <Gavel className="h-4 w-4" />
+                      {room.highestBidderFranchiseId === myFranchise.franchiseId
+                        ? 'Leading Bid'
+                        : room.currentBidCr === null
+                        ? `Open Bid · ${formatCr(requiredBidCr)}`
+                        : `Bid · ${formatCr(requiredBidCr)}${
+                            nextIncrement > 0 ? ` (+${formatCr(nextIncrement)})` : ''
+                          }`}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        room.phase !== 'LIVE' ||
+                        !canFranchiseBid(
+                          myFranchise,
+                          currentPlayer,
+                          jump50Amount,
+                          room.highestBidderFranchiseId,
+                          playerById
+                        ).allowed
+                      }
+                      onClick={() => {
+                        soundFx.unlock();
+                        onPlaceBid(jump50Amount);
+                      }}
+                      title={`Jump bid directly to ${formatCr(jump50Amount)}`}
+                      className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#131C2E] px-3 py-2.5 font-mono text-xs font-bold tabular-nums text-slate-200 transition-colors hover:border-amber-500 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      +50L ({formatCr(jump50Amount)})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        room.phase !== 'LIVE' ||
+                        !canFranchiseBid(
+                          myFranchise,
+                          currentPlayer,
+                          jump100Amount,
+                          room.highestBidderFranchiseId,
+                          playerById
+                        ).allowed
+                      }
+                      onClick={() => {
+                        soundFx.unlock();
+                        onPlaceBid(jump100Amount);
+                      }}
+                      title={`Jump bid directly to ${formatCr(jump100Amount)}`}
+                      className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-700 bg-[#131C2E] px-3 py-2.5 font-mono text-xs font-bold tabular-nums text-slate-200 transition-colors hover:border-amber-500 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      +1 Cr ({formatCr(jump100Amount)})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        room.phase !== 'LIVE' ||
+                        room.highestBidderFranchiseId === myFranchise.franchiseId ||
+                        hasPassedCurrent
+                      }
+                      onClick={onPass}
+                      className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-[#131C2E] px-3 py-2.5 text-xs font-semibold text-slate-300 transition-colors hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <SkipForward className="h-3.5 w-3.5" />
+                      {hasPassedCurrent ? 'Passed' : 'Pass'}
+                    </button>
+                  </>
+                ) : (
+                  <div className="flex w-full items-center justify-between gap-2 sm:w-auto">
+                    <span className="rounded-lg border border-slate-700/80 bg-[#131C2E] px-3 py-2 text-xs text-slate-400">
+                      Spectating live bidding
+                    </span>
+                    {FRANCHISES.some((f) => !room.franchises[f.id].ownerClientId) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const open = FRANCHISES.find((f) => !room.franchises[f.id].ownerClientId);
+                          if (open) onSelectFranchise(open.id);
+                        }}
+                        className="cursor-pointer whitespace-nowrap rounded-lg bg-amber-500 px-3 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400"
+                      >
+                        Claim Team
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+            {myFranchise &&
+              room.phase !== 'HAMMER_RESULT' &&
+              room.phase !== 'RTM_DECISION' &&
+              !bidCheck.allowed &&
+              bidCheck.reason &&
+              room.highestBidderFranchiseId !== myFranchise.franchiseId && (
+                <div className="border-t border-slate-800/60 px-4 py-1 text-[11px] text-slate-400">
+                  {bidCheck.reason}
+                </div>
+              )}
+          </div>
+        ) : null;
+
+        return (
+          <>
+            {/* Full-Width Cinema 3D Auction Hall with Integrated Live Bidding Console */}
+            {stageMode === 'cinema' && (
+              <div className="mt-4">
+                <AuctionBallroom3D
+                  room={room}
+                  playerById={playerById}
+                  myFranchiseId={me?.franchiseId ?? null}
+                  onInspectFranchise={onInspectFranchise}
+                  expanded
+                  onToggleExpand={() => setStageMode('3d')}
+                  className="h-[340px] sm:h-[380px] lg:h-[420px]"
+                  footer={stageBidDock}
+                />
+              </div>
+            )}
+
+            {/* Main 12-Col Auction War Room */}
+            <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-12">
+              {/* Center Auction Block (7 cols) */}
+              <div className="lg:col-span-7 space-y-5">
+                {stageMode === '3d' && (
+                  <AuctionBallroom3D
+                    room={room}
+                    playerById={playerById}
+                    myFranchiseId={me?.franchiseId ?? null}
+                    onInspectFranchise={onInspectFranchise}
+                    expanded={false}
+                    onToggleExpand={() => setStageMode('cinema')}
+                    className="h-[260px] sm:h-[295px]"
+                    footer={stageBidDock}
+                  />
+                )}
+
+                {currentPlayer && (
+                  <section className="relative overflow-hidden rounded-xl border border-slate-800 bg-[#131C2E] p-6">
+                    {/* Countdown Progress Bar (Classic mode only; 3D modes show synced bar right on preview) */}
+                    {stageMode === 'classic' && (
+                      <>
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-slate-400">
+                            {room.phase === 'PAUSED'
+                              ? 'Auction Paused'
+                              : room.phase === 'RTM_DECISION'
+                              ? 'Right to Match (RTM) Clock'
+                              : room.phase === 'HAMMER_RESULT'
+                              ? 'Hammer Dropped'
+                              : room.isAcceleratedRound
+                              ? 'Custom Nomination Clock'
+                              : 'Live Bidding Clock'}
+                          </span>
+                          <span
+                            ref={timerLabelRef}
+                            data-testid="auction-timer"
+                            className="font-mono text-sm font-bold tabular-nums text-amber-400"
+                          >
+                            {(room.timerRemainingMs / 1000).toFixed(1)}s
+                          </span>
+                        </div>
+                        <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            ref={barRef}
+                            className="h-full w-full origin-left bg-amber-500 transition-colors duration-150"
+                            style={{ transform: 'scaleX(1)' }}
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {/* Player Identity & Cricket Profile */}
+                    <div
+                      className={`${
+                        stageMode === 'classic' ? 'mt-6' : ''
+                      } flex flex-col justify-between gap-6 sm:flex-row sm:items-start`}
+                    >
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                     <span className="font-bold text-amber-400">
@@ -1161,46 +1830,48 @@ export function LiveAuctionView({
                   </p>
                 </div>
 
-                {/* Live Bid Box */}
-                <div className="min-w-[230px] rounded-xl border border-slate-700/80 bg-[#0B111E] p-5 text-center sm:text-right">
-                  <div className="text-xs font-medium text-slate-400">
-                    {room.phase === 'RTM_DECISION' && room.rtmState
-                      ? 'RTM Valuation On Table'
-                      : room.currentBidCr === null
-                      ? 'Opening Bid At Base'
-                      : 'Current Highest Bid'}
-                  </div>
-                  <div
-                    data-testid="current-bid-amount"
-                    className="mt-1 font-mono text-4xl font-extrabold tabular-nums text-amber-400"
-                  >
-                    {formatCr(
-                      room.phase === 'RTM_DECISION' && room.rtmState
-                        ? room.rtmState.currentBidCr
-                        : room.currentBidCr ?? currentPlayer.basePriceCr
-                    )}
-                  </div>
+                {/* Live Bid Box (Classic mode only; 3D modes show live bid directly on the stage preview) */}
+                {stageMode === 'classic' && (
+                  <div className="min-w-[230px] rounded-xl border border-slate-700/80 bg-[#0B111E] p-5 text-center sm:text-right">
+                    <div className="text-xs font-medium text-slate-400">
+                      {room.phase === 'RTM_DECISION' && room.rtmState
+                        ? 'RTM Valuation On Table'
+                        : room.currentBidCr === null
+                        ? 'Opening Bid At Base'
+                        : 'Current Highest Bid'}
+                    </div>
+                    <div
+                      data-testid="current-bid-amount"
+                      className="mt-1 font-mono text-4xl font-extrabold tabular-nums text-amber-400"
+                    >
+                      {formatCr(
+                        room.phase === 'RTM_DECISION' && room.rtmState
+                          ? room.rtmState.currentBidCr
+                          : room.currentBidCr ?? currentPlayer.basePriceCr
+                      )}
+                    </div>
 
-                  {room.highestBidderFranchiseId ? (
-                    <div className="mt-3 flex items-center justify-center gap-2.5 sm:justify-end">
-                      <FranchiseCrest franchiseId={room.highestBidderFranchiseId} size="sm" />
-                      <div className="text-left">
-                        <div className="text-xs font-bold text-white">
-                          {FRANCHISE_MAP[room.highestBidderFranchiseId].name}
-                        </div>
-                        <div className="text-[11px] text-emerald-400">
-                          {room.franchises[room.highestBidderFranchiseId].ownerName ?? 'Owner'}
+                    {room.highestBidderFranchiseId ? (
+                      <div className="mt-3 flex items-center justify-center gap-2.5 sm:justify-end">
+                        <FranchiseCrest franchiseId={room.highestBidderFranchiseId} size="sm" />
+                        <div className="text-left">
+                          <div className="text-xs font-bold text-white">
+                            {FRANCHISE_MAP[room.highestBidderFranchiseId].name}
+                          </div>
+                          <div className="text-[11px] text-emerald-400">
+                            {room.franchises[room.highestBidderFranchiseId].ownerName ?? 'Owner'}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ) : (
-                    <div className="mt-3 text-xs text-slate-500">No bids placed yet</div>
-                  )}
-                </div>
+                    ) : (
+                      <div className="mt-3 text-xs text-slate-500">No bids placed yet</div>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {/* RTM Showdown Decision Deck */}
-              {room.phase === 'RTM_DECISION' && room.rtmState && (
+              {/* RTM Showdown Decision Deck (Classic mode only; 3D modes render live RTM controls on preview) */}
+              {stageMode === 'classic' && room.phase === 'RTM_DECISION' && room.rtmState && (
                 <div
                   data-testid="rtm-decision-card"
                   className="mt-6 rounded-xl border border-sky-500/60 bg-sky-950/30 p-5"
@@ -1337,8 +2008,8 @@ export function LiveAuctionView({
                 </div>
               )}
 
-              {/* Hammer Overlay Banner */}
-              {room.phase === 'HAMMER_RESULT' && room.lastHammerResult && (
+              {/* Hammer Overlay Banner (Classic mode only; 3D modes show hammer result on preview) */}
+              {stageMode === 'classic' && room.phase === 'HAMMER_RESULT' && room.lastHammerResult && (
                 <div
                   className={`mt-6 flex items-center justify-between rounded-lg border px-5 py-4 ${
                     room.lastHammerResult.status === 'SOLD'
@@ -1390,8 +2061,8 @@ export function LiveAuctionView({
                 </div>
               )}
 
-              {/* Bidding Action Deck */}
-              {room.phase !== 'HAMMER_RESULT' && room.phase !== 'RTM_DECISION' && (
+              {/* Bidding Action Deck (Classic mode only; 3D modes dock all bidding controls directly on preview) */}
+              {stageMode === 'classic' && room.phase !== 'HAMMER_RESULT' && room.phase !== 'RTM_DECISION' && (
                 <div className="mt-6 border-t border-slate-800 pt-5">
                   {myFranchise ? (
                     <div className="space-y-3">
@@ -2069,6 +2740,9 @@ export function LiveAuctionView({
           </div>
         </aside>
       </div>
+          </>
+        );
+      })()}
 
       {(tradePopup || chatPopup) && (
         <div className="fixed bottom-5 right-5 z-40 flex flex-col items-end gap-3">

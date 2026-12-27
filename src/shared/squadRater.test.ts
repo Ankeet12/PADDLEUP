@@ -1,7 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMegaAuctionPool, buildMiniAuctionPool, buildRetainedPlayersMap } from './playerPool';
-import { EVALUATION_CRITERIA, ratePlayingXI, suggestBestPlayingXI } from './squadRater';
+import {
+  buildMegaAuctionPool,
+  buildMegaLegendsPool,
+  buildMiniAuctionPool,
+  buildRetainedPlayersMap,
+} from './playerPool';
+import {
+  EVALUATION_CRITERIA,
+  getCompatibleBattingSlotRange,
+  ratePlayingXI,
+  suggestBestPlayingXI,
+} from './squadRater';
 
 test('Every player in Mega pool includes enriched career telemetry (roleTag, stats, formerFranchiseId on stars)', () => {
   const megaPool = buildMegaAuctionPool();
@@ -134,46 +144,119 @@ test('suggestBestPlayingXI puts natural openers in slots #1 and #2 across all 10
   }
 });
 
-test('ratePlayingXI neglects listed battingPosition so moving Sunil Narine or SKY keeps rating identical', () => {
+test('ratePlayingXI allows versatile players across compatible slots while penalizing rigid out-of-position placements', () => {
   const retained = buildRetainedPlayersMap();
+  const mega = buildMegaAuctionPool();
   const mini = buildMiniAuctionPool();
-  const miller = mini.find((p) => p.name === 'David Miller')!;
-  const roster = [...retained.MI, miller];
-  const { xiIds, impactPlayerId } = suggestBestPlayingXI(roster, 4);
-  const byId = new Map(roster.map((p) => [p.id, p]));
-  const optimalXi = xiIds.map((id) => byId.get(id)!);
-  const impact = impactPlayerId ? byId.get(impactPlayerId) ?? null : null;
+  const legends = buildMegaLegendsPool();
+  const allPlayers = [...Object.values(retained).flat(), ...mega, ...mini, ...legends];
+  const findPlayer = (name: string) => {
+    const p = allPlayers.find((item) => item.name === name);
+    assert.ok(p, `Expected player ${name} in pools`);
+    return p;
+  };
 
-  const optimalRating = ratePlayingXI(optimalXi, impact);
+  const narine = findPlayer('Sunil Narine');
+  const buttler = findPlayer('Jos Buttler');
+  const sehwag = findPlayer('Virender Sehwag');
+  const sky = findPlayer('Suryakumar Yadav');
+  const miller = findPlayer('David Miller');
 
-  // Move Suryakumar Yadav (No. 3–4) into slot #1 and verify zero position penalty
-  const skyIdx = optimalXi.findIndex((p) => p.name === 'Suryakumar Yadav');
-  const reorderedSky = [...optimalXi];
-  const [sky] = reorderedSky.splice(skyIdx, 1);
-  reorderedSky.unshift(sky);
-  const skyRating = ratePlayingXI(reorderedSky, impact);
+  assert.deepEqual(getCompatibleBattingSlotRange(narine), [1, 9]);
+  assert.deepEqual(getCompatibleBattingSlotRange(buttler), [1, 6]);
+  assert.deepEqual(getCompatibleBattingSlotRange(sehwag), [1, 2]);
+  assert.deepEqual(getCompatibleBattingSlotRange(sky), [3, 5]);
+  assert.deepEqual(getCompatibleBattingSlotRange(miller), [4, 7]);
+
+  // Companion 10 players whose compatible ranges stay valid whether the test subject is at #1, #5, or #8
+  const companions = [
+    findPlayer('KL Rahul'), // [1, 5] -> #1 or #2
+    findPlayer('Rohit Sharma'), // [1, 5] -> #2 or #3
+    findPlayer('AB de Villiers'), // [1, 6] -> #3 or #4
+    findPlayer('Glenn Maxwell'), // [3, 7] -> #4 or #5
+    findPlayer('Riyan Parag'), // [3, 7] -> #5 or #6
+    findPlayer('Ravindra Jadeja'), // [4, 8] -> #6 or #7
+    findPlayer('Axar Patel'), // [4, 8] -> #7 or #8
+    findPlayer('Rashid Khan'), // [6, 10] -> stays #9
+    findPlayer('Pat Cummins'), // [7, 11] -> stays #10
+    findPlayer('Jasprit Bumrah'), // [9, 11] -> stays #11
+  ];
+
+  const placeAtSlot = (subject: typeof narine, slot: number) => {
+    const xi = [...companions];
+    xi.splice(slot - 1, 0, subject);
+    return xi;
+  };
+
+  // Sunil Narine at #1 vs #8 -> identical score and zero out-of-position weakness
+  const narineAt1 = ratePlayingXI(placeAtSlot(narine, 1), null);
+  const narineAt8 = ratePlayingXI(placeAtSlot(narine, 8), null);
   assert.equal(
-    skyRating.weaknesses.some((w) => /non-opener/i.test(w)),
+    narineAt1.weaknesses.some((w) => /out-of-position/i.test(w)),
     false,
-    'Expected no non-opener weakness penalty'
+    `Unexpected OOP weakness for Narine at #1: ${narineAt1.weaknesses.join('; ')}`
   );
-  assert.equal(skyRating.overallScore, optimalRating.overallScore);
-  assert.deepEqual(skyRating.criteriaScores, optimalRating.criteriaScores);
-
-  // Explicitly test Sunil Narine (listed as Opener) at #1 vs #8 lower order
-  const kkrRoster = [...retained.KKR];
-  const narine = kkrRoster.find((p) => p.name === 'Sunil Narine');
-  assert.ok(narine, 'Expected Sunil Narine in KKR retained squad');
-  const narineOpeningXi = [narine, ...kkrRoster.filter((p) => p.id !== narine.id)].slice(0, 11);
-  const narineLowerOrderXi = [...narineOpeningXi.slice(1), narine];
-  const narineOpenRating = ratePlayingXI(narineOpeningXi, null, null, kkrRoster);
-  const narineLowerRating = ratePlayingXI(narineLowerOrderXi, null, null, kkrRoster);
   assert.equal(
-    narineLowerRating.overallScore,
-    narineOpenRating.overallScore,
-    'Expected Sunil Narine opening vs lower order to produce identical rating'
+    narineAt8.weaknesses.some((w) => /out-of-position/i.test(w)),
+    false,
+    `Unexpected OOP weakness for Narine at #8: ${narineAt8.weaknesses.join('; ')}`
   );
-  assert.deepEqual(narineLowerRating.criteriaScores, narineOpenRating.criteriaScores);
+  assert.equal(narineAt8.overallScore, narineAt1.overallScore);
+  assert.deepEqual(narineAt8.criteriaScores, narineAt1.criteriaScores);
+
+  // Jos Buttler at #1 vs #5 -> identical score and zero out-of-position weakness
+  const buttlerAt1 = ratePlayingXI(placeAtSlot(buttler, 1), null);
+  const buttlerAt5 = ratePlayingXI(placeAtSlot(buttler, 5), null);
+  assert.equal(
+    buttlerAt1.weaknesses.some((w) => /out-of-position/i.test(w)),
+    false,
+    `Unexpected OOP weakness for Buttler at #1: ${buttlerAt1.weaknesses.join('; ')}`
+  );
+  assert.equal(
+    buttlerAt5.weaknesses.some((w) => /out-of-position/i.test(w)),
+    false,
+    `Unexpected OOP weakness for Buttler at #5: ${buttlerAt5.weaknesses.join('; ')}`
+  );
+  assert.equal(buttlerAt5.overallScore, buttlerAt1.overallScore);
+  assert.deepEqual(buttlerAt5.criteriaScores, buttlerAt1.criteriaScores);
+
+  // Virender Sehwag at #8 (6-down) vs #1 -> penalized with clear weakness
+  const sehwagAt1 = ratePlayingXI(placeAtSlot(sehwag, 1), null);
+  const sehwagAt8 = ratePlayingXI(placeAtSlot(sehwag, 8), null);
+  assert.ok(
+    sehwagAt8.overallScore < sehwagAt1.overallScore,
+    `Expected Sehwag at #8 (${sehwagAt8.overallScore}) < #1 (${sehwagAt1.overallScore})`
+  );
+  assert.ok(
+    sehwagAt8.criteriaScores.battingStrength < sehwagAt1.criteriaScores.battingStrength,
+    'Expected battingStrength drop for Sehwag at #8'
+  );
+  assert.ok(
+    sehwagAt8.criteriaScores.squadBalance < sehwagAt1.criteriaScores.squadBalance,
+    'Expected squadBalance drop for Sehwag at #8'
+  );
+  assert.ok(
+    sehwagAt8.weaknesses.some((w) => /Out-of-position batting order:.*Virender Sehwag at #8 \(best #1–#2\)/.test(w)),
+    `Expected explicit OOP weakness for Sehwag at #8, got: ${sehwagAt8.weaknesses.join('; ')}`
+  );
+
+  // Suryakumar Yadav at #1 vs #4 -> penalized
+  const skyAt4 = ratePlayingXI(placeAtSlot(sky, 4), null);
+  const skyAt1 = ratePlayingXI(placeAtSlot(sky, 1), null);
+  assert.ok(skyAt1.overallScore < skyAt4.overallScore);
+  assert.ok(
+    skyAt1.weaknesses.some((w) => /Out-of-position batting order:.*Suryakumar Yadav at #1 \(best #3–#5\)/.test(w)),
+    `Expected explicit OOP weakness for SKY at #1, got: ${skyAt1.weaknesses.join('; ')}`
+  );
+
+  // David Miller at #1 vs #5 -> penalized
+  const millerAt5 = ratePlayingXI(placeAtSlot(miller, 5), null);
+  const millerAt1 = ratePlayingXI(placeAtSlot(miller, 1), null);
+  assert.ok(millerAt1.overallScore < millerAt5.overallScore);
+  assert.ok(
+    millerAt1.weaknesses.some((w) => /Out-of-position batting order:.*David Miller at #1 \(best #4–#7\)/.test(w)),
+    `Expected explicit OOP weakness for Miller at #1, got: ${millerAt1.weaknesses.join('; ')}`
+  );
 });
 
 test('suggestBestPlayingXI picks distinct Batting-2nd and Bowling-2nd Impact Subs respecting overseas cap', () => {

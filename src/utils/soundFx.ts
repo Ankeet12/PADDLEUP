@@ -1,6 +1,11 @@
 class SoundFxEngine {
   private ctx: AudioContext | null = null;
   public muted = false;
+  private duckFactor = 1;
+
+  public setDucking(ducked: boolean): void {
+    this.duckFactor = ducked ? 0.38 : 1;
+  }
 
   private getContext(): AudioContext | null {
     if (this.muted || typeof window === 'undefined') return null;
@@ -31,7 +36,7 @@ class SoundFxEngine {
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(520, now);
     osc.frequency.exponentialRampToValueAtTime(780, now + 0.08);
-    gain.gain.setValueAtTime(0.08, now);
+    gain.gain.setValueAtTime(0.08 * this.duckFactor, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
     osc.connect(gain);
     gain.connect(ctx.destination);
@@ -47,7 +52,7 @@ class SoundFxEngine {
     const gain = ctx.createGain();
     osc.type = 'sine';
     osc.frequency.setValueAtTime(urgent ? 980 : 720, now);
-    gain.gain.setValueAtTime(urgent ? 0.065 : 0.035, now);
+    gain.gain.setValueAtTime((urgent ? 0.065 : 0.035) * this.duckFactor, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
     osc.connect(gain);
     gain.connect(ctx.destination);
@@ -66,7 +71,7 @@ class SoundFxEngine {
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(160, now + offset);
       osc.frequency.exponentialRampToValueAtTime(58, now + offset + 0.09);
-      gain.gain.setValueAtTime(0.18, now + offset);
+      gain.gain.setValueAtTime(0.18 * this.duckFactor, now + offset);
       gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.12);
       osc.connect(gain);
       gain.connect(ctx.destination);
@@ -85,7 +90,7 @@ class SoundFxEngine {
       const gain = ctx.createGain();
       osc.type = 'sine';
       osc.frequency.setValueAtTime(freq, now + idx * 0.055);
-      gain.gain.setValueAtTime(0.075, now + idx * 0.055);
+      gain.gain.setValueAtTime(0.075 * this.duckFactor, now + idx * 0.055);
       gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.055 + 0.32);
       osc.connect(gain);
       gain.connect(ctx.destination);
