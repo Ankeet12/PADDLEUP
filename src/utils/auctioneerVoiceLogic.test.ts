@@ -11,6 +11,7 @@ import {
   buildRtmLine,
   checkBidMilestone,
   formatCrForSpeech,
+  formatCrShortForSpeech,
   getSpatialCueForTableX,
   getSpatialPhrase,
   shouldInterruptCurrent,
@@ -50,12 +51,64 @@ test('getSpatialCueForTableX reflects auctioneer facing perspective toward audie
   assert.equal(getSpatialPhrase(0), 'Across the room,');
 });
 
-test('shouldInterruptCurrent lets fresh bids interrupt countdown lines and hammer interrupt everything', () => {
+test('shouldInterruptCurrent protects opening/closing statements and lets hyper-bids interrupt each other', () => {
   assert.equal(shouldInterruptCurrent('countdown', 'bid'), true);
   assert.equal(shouldInterruptCurrent('bid', 'countdown'), false);
   assert.equal(shouldInterruptCurrent('milestone', 'hammer'), true);
   assert.equal(shouldInterruptCurrent('hammer', 'bid'), false);
   assert.equal(shouldInterruptCurrent('bid', 'bid', true), true);
+  // Protected opening/closing lines cannot be interrupted by bids, countdowns, or other reveals
+  assert.equal(shouldInterruptCurrent('milestone', 'bid', true, true), false);
+  assert.equal(shouldInterruptCurrent('milestone', 'milestone', true, true), false);
+  assert.equal(shouldInterruptCurrent('hammer', 'milestone', true, true), false);
+  // Fresh hammer can supersede an older non-hammer protected line if host forces Hammer
+  assert.equal(shouldInterruptCurrent('milestone', 'hammer', true, true), true);
+});
+
+test('hyper-bidding calls stay ultra-short and formatCrShortForSpeech is compact', () => {
+  assert.equal(formatCrShortForSpeech(0.5), '50 lakh');
+  assert.equal(formatCrShortForSpeech(5), '5');
+  assert.equal(formatCrShortForSpeech(5.5), '5 point 5');
+  assert.equal(formatCrShortForSpeech(10.25), '10 point 25');
+
+  const shortCall = buildBidCallLine({
+    bidderFranchiseId: 'MI',
+    bidCr: 6.5,
+    nextBidCr: 6.75,
+    myFranchiseId: 'CSK',
+    wasJustOutbidByThis: false,
+    isNewThirdBidder: false,
+    bidCountForPlayer: 2,
+    hyperBidding: true,
+  });
+  assert.equal(shortCall.text, 'With MI!');
+  assert.equal(shortCall.interrupt, true);
+
+  const outbidShort = buildBidCallLine({
+    bidderFranchiseId: 'CSK',
+    bidCr: 6.75,
+    nextBidCr: 7.0,
+    myFranchiseId: 'MI',
+    wasJustOutbidByThis: true,
+    isNewThirdBidder: false,
+    bidCountForPlayer: 3,
+    hyperBidding: true,
+  });
+  assert.equal(outbidShort.text, 'Against you, CSK!');
+
+  assert.equal(buildIntroLine().protected, true);
+  assert.equal(buildPlayerRevealLine(samplePlayer, 0).protected, true);
+  assert.equal(buildPlayerRevealLine(samplePlayer, 0).queueIfBlocked, true);
+  assert.equal(
+    buildHammerLine({
+      playerId: 'p1',
+      playerName: 'Jasprit Bumrah',
+      status: 'SOLD',
+      franchiseId: 'MI',
+      priceCr: 15,
+    }).protected,
+    true
+  );
 });
 
 test('checkBidMilestone detects 5 Cr, 10 Cr, 15 Cr, and 20 Cr crossings cleanly', () => {

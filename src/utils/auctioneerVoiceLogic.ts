@@ -28,8 +28,12 @@ export interface VoiceUtteranceRequest {
   priority: VoicePriority;
   rate?: number;
   pitch?: number;
-  /** Interrupts currently speaking line even if same priority (used for fresh bids & hammer). */
+  /** Interrupts currently speaking line even if same priority (used for fresh hyper-bids & hammer). */
   interrupt?: boolean;
+  /** Protects opening/closing statements (intro, reveal, set transition, hammer) from mid-sentence cutoff. */
+  protected?: boolean;
+  /** If another protected statement is currently finishing, queue this statement right behind it instead of dropping or cutting it off. */
+  queueIfBlocked?: boolean;
   /** Key to suppress duplicate triggers of the same cue. */
   dedupeKey?: string;
 }
@@ -98,9 +102,28 @@ export function formatCrForSpeech(amountCr: number): string {
   return `${intToWords(crores)} Crore ${intToWords(lakhs)} Lakh`;
 }
 
+/**
+ * Ultra-short Cr phrasing for rapid hyper-bidding calls (e.g. "Five-Fifty", "Six", "Ten-Two-Five").
+ */
+export function formatCrShortForSpeech(amountCr: number): string {
+  if (!Number.isFinite(amountCr) || amountCr <= 0) return 'zero';
+  const totalLakhs = Math.round(amountCr * 100);
+  const crores = Math.floor(totalLakhs / 100);
+  const lakhs = totalLakhs % 100;
+  if (crores === 0) return `${lakhs} lakh`;
+  if (lakhs === 0) return `${crores}`;
+  if (lakhs % 10 === 0) return `${crores} point ${lakhs / 10}`;
+  return `${crores} point ${lakhs}`;
+}
+
 export function getSpokenTeamName(franchiseId: FranchiseId): string {
   const info = FRANCHISE_MAP[franchiseId];
   return info ? info.name : franchiseId;
+}
+
+export function getSpokenTeamShort(franchiseId: FranchiseId): string {
+  const info = FRANCHISE_MAP[franchiseId];
+  return info ? info.shortName : franchiseId;
 }
 
 /**
@@ -129,9 +152,18 @@ export function getSpatialPhrase(tableX: number | null | undefined): string {
 export function shouldInterruptCurrent(
   currentPriority: VoicePriority | null,
   incomingPriority: VoicePriority,
-  incomingInterrupt = false
+  incomingInterrupt = false,
+  currentProtected = false
 ): boolean {
   if (!currentPriority) return true;
+  // Protected opening/closing lines (intro, reveal, transition, hammer) finish cleanly without mid-sentence cutoffs.
+  if (currentProtected) {
+    // Only a fresh hammer gavel call can override an older non-hammer protected line if host forces Hammer immediately.
+    if (incomingPriority === 'hammer' && currentPriority !== 'hammer') {
+      return true;
+    }
+    return false;
+  }
   const curRank = VOICE_PRIORITY_RANK[currentPriority];
   const incRank = VOICE_PRIORITY_RANK[incomingPriority];
   if (incRank > curRank) return true;
@@ -147,18 +179,21 @@ export function buildIntroLine(): VoiceUtteranceRequest {
     text: "Welcome to the mega auction! Let's get underway.",
     priority: 'milestone',
     rate: 1.0,
-    pitch: 1.0,
-    interrupt: true,
+    pitch: 1.02,
+    protected: true,
+    queueIfBlocked: true,
     dedupeKey: 'intro',
   };
 }
 
 export function buildSetTransitionLine(setName: string): VoiceUtteranceRequest {
   return {
-    text: `Moving on to our next set of players: ${setName}.`,
+    text: `Moving on to our next set: ${setName}.`,
     priority: 'milestone',
-    rate: 1.02,
-    pitch: 1.02,
+    rate: 1.03,
+    pitch: 1.03,
+    protected: true,
+    queueIfBlocked: true,
     dedupeKey: `set:${setName}`,
   };
 }
@@ -169,7 +204,8 @@ export function buildAcceleratedLine(): VoiceUtteranceRequest {
     priority: 'milestone',
     rate: 1.05,
     pitch: 1.05,
-    interrupt: true,
+    protected: true,
+    queueIfBlocked: true,
     dedupeKey: 'accelerated',
   };
 }
@@ -187,9 +223,10 @@ export function buildPlayerRevealLine(
   return {
     text: `Next out of the bag, ${player.name}. Base price is ${baseWords}. ${opener}`,
     priority: 'milestone',
-    rate: 1.04,
-    pitch: 1.02,
-    interrupt: true,
+    rate: 1.06,
+    pitch: 1.03,
+    protected: true,
+    queueIfBlocked: true,
     dedupeKey: `reveal:${player.id}`,
   };
 }
@@ -205,23 +242,44 @@ export interface BidCallParams {
   tableX?: number | null;
   bidCountForPlayer: number;
   useSpatialCue?: boolean;
+  /** Rapid back-and-forth bidding: keep calls ultra-short & snappy (e.g. "With MI!", "CSK!"). */
+  hyperBidding?: boolean;
 }
 
 export function buildBidCallLine(params: BidCallParams): VoiceUtteranceRequest {
   const {
     bidderFranchiseId,
+    bidCr,
     nextBidCr,
     wasJustOutbidByThis,
     isNewThirdBidder,
     tableX,
     bidCountForPlayer,
     useSpatialCue,
+    hyperBidding = false,
   } = params;
 
   const teamName = getSpokenTeamName(bidderFranchiseId);
+  const shortCode = getSpokenTeamShort(bidderFranchiseId);
   let text: string;
 
-  if (isNewThirdBidder) {
+  if (hyperBidding) {
+    if (isNewThirdBidder) {
+      text = `${shortCode} joins in!`;
+    } else if (wasJustOutbidByThis) {
+      text = `Against you, ${shortCode}!`;
+    } else if (useSpatialCue && tableX !== undefined && tableX !== null) {
+      const side = getSpatialCueForTableX(tableX);
+      const dir = side === 'left' ? 'Left' : side === 'right' ? 'Right' : 'Center';
+      text = `${dir}, ${shortCode}!`;
+    } else if (bidCountForPlayer % 4 === 0) {
+      text = `${shortCode}, ${formatCrShortForSpeech(bidCr)}!`;
+    } else if (bidCountForPlayer % 2 === 0) {
+      text = `With ${shortCode}!`;
+    } else {
+      text = `Now ${shortCode}!`;
+    }
+  } else if (isNewThirdBidder) {
     text = `New bidder enters the fray! ${teamName}.`;
   } else if (wasJustOutbidByThis) {
     text = `Against you, ${teamName}!`;
@@ -236,8 +294,8 @@ export function buildBidCallLine(params: BidCallParams): VoiceUtteranceRequest {
   return {
     text,
     priority: 'bid',
-    rate: 1.12,
-    pitch: isNewThirdBidder || wasJustOutbidByThis ? 1.08 : 1.02,
+    rate: hyperBidding ? 1.24 : 1.12,
+    pitch: isNewThirdBidder || wasJustOutbidByThis ? 1.08 : 1.03,
     interrupt: true,
     dedupeKey: `bid:${bidderFranchiseId}:${params.bidCr}`,
   };
@@ -367,15 +425,19 @@ export function buildHammerLine(result: HammerResult): VoiceUtteranceRequest {
         rate: 1.04,
         pitch: 1.08,
         interrupt: true,
+        protected: true,
+        queueIfBlocked: true,
         dedupeKey: `hammer:${result.playerId}:rtm`,
       };
     }
     return {
       text: `Sold! To ${teamName} for ${amountWords}!`,
       priority: 'hammer',
-      rate: 1.06,
+      rate: 1.05,
       pitch: 1.1,
       interrupt: true,
+      protected: true,
+      queueIfBlocked: true,
       dedupeKey: `hammer:${result.playerId}:sold`,
     };
   }
@@ -383,9 +445,11 @@ export function buildHammerLine(result: HammerResult): VoiceUtteranceRequest {
   return {
     text: 'No takers? Unsold.',
     priority: 'hammer',
-    rate: 0.96,
-    pitch: 0.92,
+    rate: 0.98,
+    pitch: 0.94,
     interrupt: true,
+    protected: true,
+    queueIfBlocked: true,
     dedupeKey: `hammer:${result.playerId}:unsold`,
   };
 }

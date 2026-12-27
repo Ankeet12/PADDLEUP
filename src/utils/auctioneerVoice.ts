@@ -6,6 +6,7 @@ import {
 } from './auctioneerVoiceLogic';
 
 const STORAGE_KEY = 'paddleup_auctioneer_voice';
+const MAX_PROTECTED_QUEUE = 2;
 
 type CaptionListener = (caption: { text: string; speaking: boolean } | null) => void;
 
@@ -13,10 +14,14 @@ class AuctioneerVoiceEngine {
   private enabled = true;
   private selectedVoice: SpeechSynthesisVoice | null = null;
   private currentPriority: VoicePriority | null = null;
+  private currentProtected = false;
+  private currentUtteranceId = 0;
   private speaking = false;
   private lastBidSpeakAt = 0;
+  private queue: VoiceUtteranceRequest[] = [];
   private caption: { text: string; speaking: boolean } | null = null;
   private clearCaptionTimer: number | null = null;
+  private safetyTimer: number | null = null;
   private listeners = new Set<CaptionListener>();
   private voicesBound = false;
 
@@ -42,13 +47,17 @@ class AuctioneerVoiceEngine {
   private pickBestVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
     if (voices.length === 0) return null;
     const preferredPatterns = [
-      // Indian & British broadcast auctioneer voices first
-      (v: SpeechSynthesisVoice) => /en-IN/i.test(v.lang) && /Ravi|Rishi|Google|Microsoft/i.test(v.name),
+      // Clear Indian & British broadcast auctioneer voices first (favor natural/female broadcast tone)
+      (v: SpeechSynthesisVoice) =>
+        /en-IN/i.test(v.lang) && /Neerja|Heera|Veena|Kavya|Swara|Aditi|Google/i.test(v.name),
       (v: SpeechSynthesisVoice) => /en-IN/i.test(v.lang),
-      (v: SpeechSynthesisVoice) => /en-GB/i.test(v.lang) && /Google UK English Male|Daniel|Oliver|Arthur|Ryan|George/i.test(v.name),
+      (v: SpeechSynthesisVoice) =>
+        /en-GB/i.test(v.lang) &&
+        /Google UK English Female|Sonia|Libby|Hazel|Serena|Kate|Martha|Natural/i.test(v.name),
       (v: SpeechSynthesisVoice) => /en-GB/i.test(v.lang),
       (v: SpeechSynthesisVoice) => /en-AU/i.test(v.lang),
-      (v: SpeechSynthesisVoice) => /^en/i.test(v.lang) && /Natural|Neural|Google|Premium/i.test(v.name),
+      (v: SpeechSynthesisVoice) =>
+        /^en/i.test(v.lang) && /Natural|Neural|Google|Premium/i.test(v.name),
       (v: SpeechSynthesisVoice) => /^en/i.test(v.lang),
     ];
     for (const test of preferredPatterns) {
@@ -99,6 +108,10 @@ class AuctioneerVoiceEngine {
     return this.speaking;
   }
 
+  public isSpeakingProtected(): boolean {
+    return this.speaking && this.currentProtected;
+  }
+
   public subscribeCaption(listener: CaptionListener): () => void {
     this.listeners.add(listener);
     listener(this.caption);
@@ -110,6 +123,18 @@ class AuctioneerVoiceEngine {
   private emitCaption(next: { text: string; speaking: boolean } | null): void {
     this.caption = next;
     this.listeners.forEach((fn) => fn(next));
+  }
+
+  private clearTimers(): void {
+    if (typeof window === 'undefined') return;
+    if (this.clearCaptionTimer !== null) {
+      window.clearTimeout(this.clearCaptionTimer);
+      this.clearCaptionTimer = null;
+    }
+    if (this.safetyTimer !== null) {
+      window.clearTimeout(this.safetyTimer);
+      this.safetyTimer = null;
+    }
   }
 
   private scheduleCaptionClear(delayMs: number): void {
@@ -125,6 +150,12 @@ class AuctioneerVoiceEngine {
     }, delayMs);
   }
 
+  private estimateDurationMs(text: string, rate: number): number {
+    const words = Math.max(1, text.trim().split(/\s+/).length);
+    const msPerWord = 340 / Math.max(0.85, rate);
+    return Math.min(8500, Math.max(1400, Math.round(words * msPerWord + 1200)));
+  }
+
   public unlock(): void {
     this.bindVoices();
     const synth = this.getSynth();
@@ -136,7 +167,6 @@ class AuctioneerVoiceEngine {
         // ignore
       }
     }
-    // Resume paused queue on mobile Safari/Chrome after user gesture
     try {
       if (synth.paused) synth.resume();
     } catch {
@@ -145,6 +175,9 @@ class AuctioneerVoiceEngine {
   }
 
   public cancel(): void {
+    this.currentUtteranceId += 1;
+    this.queue = [];
+    this.clearTimers();
     const synth = this.getSynth();
     if (synth) {
       try {
@@ -155,47 +188,78 @@ class AuctioneerVoiceEngine {
     }
     this.speaking = false;
     this.currentPriority = null;
+    this.currentProtected = false;
     soundFx.setDucking(false);
-    if (typeof window !== 'undefined' && this.clearCaptionTimer !== null) {
-      window.clearTimeout(this.clearCaptionTimer);
-      this.clearCaptionTimer = null;
-    }
     this.emitCaption(null);
   }
 
-  public speak(req: VoiceUtteranceRequest): void {
-    if (!req.text.trim()) return;
-    if (!this.enabled || soundFx.muted) return;
+  private enqueueProtected(req: VoiceUtteranceRequest): void {
+    if (req.dedupeKey && this.queue.some((q) => q.dedupeKey === req.dedupeKey)) {
+      return;
+    }
+    // If a newer player reveal arrives while queue already has a stale reveal, replace it.
+    if (req.dedupeKey?.startsWith('reveal:')) {
+      this.queue = this.queue.filter((q) => !q.dedupeKey?.startsWith('reveal:'));
+    }
+    if (this.queue.length >= MAX_PROTECTED_QUEUE) {
+      this.queue.shift();
+    }
+    this.queue.push(req);
+  }
 
+  private finishUtterance(utteranceId: number): void {
+    if (utteranceId !== this.currentUtteranceId) return;
+    if (this.safetyTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.safetyTimer);
+      this.safetyTimer = null;
+    }
+
+    const prevProtected = this.currentProtected;
+    this.speaking = false;
+    this.currentPriority = null;
+    this.currentProtected = false;
+
+    const next = this.queue.shift();
+    if (next && this.enabled && !soundFx.muted) {
+      this.dispatchNow(next);
+      return;
+    }
+
+    soundFx.setDucking(false);
+    if (this.caption) {
+      this.emitCaption({ text: this.caption.text, speaking: false });
+    }
+    this.scheduleCaptionClear(prevProtected ? 2400 : 1800);
+  }
+
+  private dispatchNow(req: VoiceUtteranceRequest): void {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    // Anti-spam throttle for rapid consecutive bot bids (keep audio crisp & snappy)
-    if (req.priority === 'bid' && now - this.lastBidSpeakAt < 420 && this.currentPriority === 'bid') {
-      return;
-    }
-
-    if (
-      this.speaking &&
-      !shouldInterruptCurrent(this.currentPriority, req.priority, req.interrupt)
-    ) {
-      return;
-    }
-
-    // Always update live broadcast caption so players see commentary even if TTS voices are muted/loading
-    if (this.clearCaptionTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(this.clearCaptionTimer);
-      this.clearCaptionTimer = null;
-    }
+    this.clearTimers();
     this.emitCaption({ text: req.text, speaking: true });
 
     const synth = this.getSynth();
+    const utteranceId = ++this.currentUtteranceId;
+    const rate = req.rate ?? 1.04;
+
     if (!synth || typeof SpeechSynthesisUtterance === 'undefined') {
-      this.speaking = false;
-      this.scheduleCaptionClear(3000);
+      // Headless / no-TTS fallback: keep caption visible for its realistic spoken duration so queue order works everywhere
+      this.currentPriority = req.priority;
+      this.currentProtected = Boolean(req.protected);
+      this.speaking = true;
+      if (typeof window !== 'undefined') {
+        const fakeDuration = Math.min(2400, this.estimateDurationMs(req.text, rate) - 600);
+        this.safetyTimer = window.setTimeout(() => {
+          this.finishUtterance(utteranceId);
+        }, Math.max(900, fakeDuration));
+      } else {
+        this.speaking = false;
+        this.currentProtected = false;
+      }
       return;
     }
 
     try {
-      // Cancel lower/interrupted line so audio never lags behind the live countdown clock
+      // Cancel lower/interrupted line so audio never lags behind rapid bidding or countdown clock
       synth.cancel();
       const utterance = new SpeechSynthesisUtterance(req.text);
       if (this.selectedVoice) {
@@ -204,43 +268,68 @@ class AuctioneerVoiceEngine {
       } else {
         utterance.lang = 'en-IN';
       }
-      utterance.rate = req.rate ?? 1.04;
+      utterance.rate = rate;
       utterance.pitch = req.pitch ?? 1.02;
-      utterance.volume = 0.92;
+      utterance.volume = 0.94;
 
       this.currentPriority = req.priority;
+      this.currentProtected = Boolean(req.protected);
       this.speaking = true;
       if (req.priority === 'bid') {
         this.lastBidSpeakAt = now;
       }
       soundFx.setDucking(true);
 
-      utterance.onend = () => {
-        if (this.currentPriority === req.priority) {
-          this.speaking = false;
-          this.currentPriority = null;
-          soundFx.setDucking(false);
-          if (this.caption) {
-            this.emitCaption({ text: this.caption.text, speaking: false });
-          }
-          this.scheduleCaptionClear(2400);
-        }
-      };
+      utterance.onend = () => this.finishUtterance(utteranceId);
+      utterance.onerror = () => this.finishUtterance(utteranceId);
 
-      utterance.onerror = () => {
-        this.speaking = false;
-        this.currentPriority = null;
-        soundFx.setDucking(false);
-        this.scheduleCaptionClear(2000);
-      };
+      // Watchdog fallback in case a browser silently drops SpeechSynthesis onend
+      if (typeof window !== 'undefined') {
+        this.safetyTimer = window.setTimeout(() => {
+          this.finishUtterance(utteranceId);
+        }, this.estimateDurationMs(req.text, rate));
+      }
 
       synth.speak(utterance);
     } catch {
-      this.speaking = false;
-      this.currentPriority = null;
-      soundFx.setDucking(false);
-      this.scheduleCaptionClear(2200);
+      this.finishUtterance(utteranceId);
     }
+  }
+
+  public speak(req: VoiceUtteranceRequest): void {
+    if (!req.text.trim()) return;
+    if (!this.enabled || soundFx.muted) return;
+
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // Anti-spam throttle for rapid consecutive bot bids (keep audio crisp & snappy)
+    if (
+      req.priority === 'bid' &&
+      now - this.lastBidSpeakAt < 280 &&
+      this.currentPriority === 'bid'
+    ) {
+      return;
+    }
+
+    if (this.speaking) {
+      const canInterrupt = shouldInterruptCurrent(
+        this.currentPriority,
+        req.priority,
+        req.interrupt,
+        this.currentProtected
+      );
+      if (!canInterrupt) {
+        if (req.queueIfBlocked) {
+          this.enqueueProtected(req);
+        }
+        return;
+      }
+      // Fresh hammer owns the closing stage — clear any stale queued reveals
+      if (req.priority === 'hammer') {
+        this.queue = [];
+      }
+    }
+
+    this.dispatchNow(req);
   }
 }
 

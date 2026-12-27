@@ -226,6 +226,7 @@ export function LiveAuctionView({
   const prevBidderRef = useRef<FranchiseId | null>(room.highestBidderFranchiseId);
   const seenBiddersRef = useRef<Set<FranchiseId>>(new Set());
   const bidCountForPlayerRef = useRef<number>(0);
+  const lastBidAtRef = useRef<number>(0);
   const spokeBiddingWarRef = useRef<boolean>(false);
   const spokeBigDecisionRef = useRef<boolean>(false);
   const countdownBucketsSpokenRef = useRef<Set<number>>(new Set());
@@ -382,6 +383,7 @@ export function LiveAuctionView({
 
     seenBiddersRef.current = new Set();
     bidCountForPlayerRef.current = 0;
+    lastBidAtRef.current = 0;
     spokeBiddingWarRef.current = false;
     spokeBigDecisionRef.current = false;
     countdownBucketsSpokenRef.current = new Set();
@@ -397,19 +399,16 @@ export function LiveAuctionView({
 
     if (room.phase === 'LIVE' || room.phase === 'PAUSED') {
       if (setChanged) {
+        // Both set transition and player reveal are protected & queued so neither cuts off the other or the previous hammer call.
         auctioneerVoice.speak(buildSetTransitionLine(p.setName));
+        variantCounterRef.current += 1;
+        auctioneerVoice.speak(buildPlayerRevealLine(p, variantCounterRef.current));
       } else if (!isVeryFirst) {
         variantCounterRef.current += 1;
         auctioneerVoice.speak(buildPlayerRevealLine(p, variantCounterRef.current));
       } else {
-        // After brief intro pause, announce the opening player on the podium
-        const revealPlayer = p;
-        const timer = window.setTimeout(() => {
-          if (prevPlayerIdRef.current === revealPlayer.id) {
-            auctioneerVoice.speak(buildPlayerRevealLine(revealPlayer, 0));
-          }
-        }, 2800);
-        return () => window.clearTimeout(timer);
+        // Queue opening player reveal right behind intro so intro always finishes cleanly before reveal speaks.
+        auctioneerVoice.speak(buildPlayerRevealLine(p, 0));
       }
     }
   }, [room.currentPlayer, room.phase]);
@@ -452,6 +451,11 @@ export function LiveAuctionView({
       const bidderState = room.franchises[curBidder];
       const isPurseTight = Boolean(bidderState && bidderState.purseRemainingCr <= Math.max(10, nextRequired * 1.35));
 
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const timeSinceLastBidMs = lastBidAtRef.current > 0 ? nowMs - lastBidAtRef.current : Infinity;
+      lastBidAtRef.current = nowMs;
+      const isHyperBidding = bidCountForPlayerRef.current >= 2 || timeSinceLastBidMs < 2400;
+
       if (milestone) {
         auctioneerVoice.speak(milestone);
       } else if (bidCountForPlayerRef.current >= 7 && !spokeBiddingWarRef.current) {
@@ -472,6 +476,7 @@ export function LiveAuctionView({
             tableX,
             bidCountForPlayer: bidCountForPlayerRef.current,
             useSpatialCue: bidCountForPlayerRef.current % 3 === 0,
+            hyperBidding: isHyperBidding,
           })
         );
       }
@@ -535,7 +540,10 @@ export function LiveAuctionView({
         hesitationTimerRef.current = null;
       }
       if (room.lastHammerResult.status === 'SOLD') {
-        soundFx.playSold();
+        soundFx.playSold(
+          room.lastHammerResult.priceCr ?? 0,
+          Boolean(room.lastHammerResult.rtmUsed)
+        );
       } else {
         soundFx.playUnsold();
       }

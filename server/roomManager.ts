@@ -838,7 +838,8 @@ export class RoomManager {
     room.passedFranchiseIds.clear();
     room.lastHammerResult = null;
     room.timerEndsAtMs = nowMs + room.bidTimerSeconds * 1000;
-    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1400 : null;
+    const openingGraceMs = Math.max(1800, Math.min(room.bidTimerSeconds * 1000 - 1500, 5200));
+    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + openingGraceMs : null;
 
     const first = room.pool[0];
     if (first) {
@@ -1024,7 +1025,8 @@ export class RoomManager {
       room.lastHammerResult = null;
       room.phase = 'LIVE';
       room.timerEndsAtMs = nowMs + room.bidTimerSeconds * 1000;
-      room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1400 : null;
+      const setGraceMs = Math.max(2000, Math.min(room.bidTimerSeconds * 1000 - 1500, 3800));
+      room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + setGraceMs : null;
       const nextP = room.pool[idx];
       this.pushFeed(room, {
         type: 'set',
@@ -1291,7 +1293,8 @@ export class RoomManager {
     room.pausedRemainingMs = null;
     room.phase = 'LIVE';
     room.timerEndsAtMs = nowMs + effectiveTimerSec * 1000;
-    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1400 : null;
+    const rebidGraceMs = Math.max(1800, Math.min(effectiveTimerSec * 1000 - 1500, 3200));
+    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + rebidGraceMs : null;
     room.nextCpuRtmAtMs = null;
     room.lastActivityAtMs = nowMs;
 
@@ -2625,7 +2628,7 @@ export class RoomManager {
     room.timerEndsAtMs = null;
     room.nextCpuBidAtMs = null;
     room.nextCpuRtmAtMs = null;
-    room.hammerEndsAtMs = nowMs + 2200;
+    room.hammerEndsAtMs = nowMs + 2800;
   }
 
   private finalizeSale(
@@ -2678,7 +2681,7 @@ export class RoomManager {
     room.timerEndsAtMs = null;
     room.nextCpuBidAtMs = null;
     room.nextCpuRtmAtMs = null;
-    room.hammerEndsAtMs = nowMs + 2200;
+    room.hammerEndsAtMs = nowMs + 4800;
   }
 
   private advanceToNextPlayer(room: InternalRoom, nowMs: number): void {
@@ -2703,7 +2706,8 @@ export class RoomManager {
         room.hammerEndsAtMs = null;
         room.phase = 'LIVE';
         room.timerEndsAtMs = nowMs + effectiveTimerSec * 1000;
-        room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1100 : null;
+        const nomGraceMs = Math.max(1800, Math.min(effectiveTimerSec * 1000 - 1500, 3400));
+        room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + nomGraceMs : null;
         this.pushFeed(room, {
           type: 'accelerate',
           playerId: nextPlayer.id,
@@ -2742,9 +2746,14 @@ export class RoomManager {
     room.hammerEndsAtMs = null;
     room.phase = 'LIVE';
     room.timerEndsAtMs = nowMs + effectiveTimerSec * 1000;
-    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + 1300 : null;
+    const isNewSet = Boolean(prevPlayer && nextPlayer.setNumber !== prevPlayer.setNumber);
+    const revealGraceMs = Math.max(
+      1800,
+      Math.min(effectiveTimerSec * 1000 - 1500, isNewSet ? 4200 : 3200)
+    );
+    room.nextCpuBidAtMs = room.cpuAutoFill ? nowMs + revealGraceMs : null;
 
-    if (prevPlayer && nextPlayer.setNumber !== prevPlayer.setNumber) {
+    if (isNewSet) {
       this.pushFeed(room, {
         type: 'set',
         message: `Now entering Set ${nextPlayer.setNumber}: ${nextPlayer.setName}`,

@@ -72,8 +72,8 @@ test('Room creation, multiplayer join, bidding timer reset, and hammer settlemen
   assert.equal(afterHammer.lastHammerResult?.franchiseId, 'CSK');
   assert.equal(afterHammer.franchises.CSK.boughtPlayers.length, 1);
 
-  // 2.2s later -> advances to player #2
-  manager.tick(24500);
+  // 4.8s later -> advances to player #2 after closing call finishes
+  manager.tick(27000);
   const nextRound = manager.getSnapshot(created.roomCode)!;
   assert.equal(nextRound.phase, 'LIVE');
   assert.equal(nextRound.currentPlayerIndex, 1);
@@ -141,7 +141,7 @@ test('Host can customize purse, max squad, and foreign slots at creation and in 
   let now = 2000;
   while (current.phase === 'LIVE' && current.currentPlayer && !current.currentPlayer.isOverseas && guard < 15) {
     manager.settleNow(created.roomCode, hostId, now);
-    manager.tick(now + 2500);
+    manager.tick(now + 3000);
     current = manager.getSnapshot(created.roomCode)!;
     now += 4000;
     guard++;
@@ -151,15 +151,15 @@ test('Host can customize purse, max squad, and foreign slots at creation and in 
   // MI wins first overseas player (filling maxOverseas = 1)
   manager.placeBid(created.roomCode, hostId, undefined, now);
   manager.settleNow(created.roomCode, hostId, now + 500);
-  manager.tick(now + 3000);
-  now += 5000;
+  manager.tick(now + 5500);
+  now += 6500;
 
   // Advance to next overseas player and verify bidding is blocked at 1/1
   current = manager.getSnapshot(created.roomCode)!;
   guard = 0;
   while (current.phase === 'LIVE' && current.currentPlayer && !current.currentPlayer.isOverseas && guard < 15) {
     manager.settleNow(created.roomCode, hostId, now);
-    manager.tick(now + 2500);
+    manager.tick(now + 3000);
     current = manager.getSnapshot(created.roomCode)!;
     now += 4000;
     guard++;
@@ -197,7 +197,7 @@ test('Mega Auction RTM workflow: USE_RTM -> COUNTER_RAISE -> FINAL_MATCH awards 
     guard < 40
   ) {
     manager.settleNow(created.roomCode, hostId, now);
-    manager.tick(now + 2500);
+    manager.tick(now + 3000);
     current = manager.getSnapshot(created.roomCode)!;
     now += 4000;
     guard++;
@@ -258,7 +258,7 @@ test('Accelerated Round allows nominating later-set players and skips already-so
 
   // Settle current player unsold and advance -> nominated player must come onto the block next
   manager.settleNow(created.roomCode, hostId, 2500);
-  manager.tick(5000);
+  manager.tick(5500);
   const onBlock = manager.getSnapshot(created.roomCode)!;
   assert.equal(onBlock.phase, 'LIVE');
   assert.equal(onBlock.currentPlayer?.id, lateTarget.id);
@@ -789,7 +789,7 @@ test('Seeded open public rooms reset cleanly to LOBBY when all participants leav
   manager.startAuction('IPL27M', player1, 1000);
   manager.placeBid('IPL27M', player1, undefined, 2000);
   manager.settleNow('IPL27M', player1, 2500);
-  manager.tick(5000);
+  manager.tick(7500);
 
   let live = manager.getSnapshot('IPL27M')!;
   assert.equal(live.phase, 'LIVE');
@@ -848,7 +848,7 @@ test('CPU AI bots are enabled by default in newly created and seeded rooms and c
   assert.equal(Object.values(toggledOn.franchises).filter((f) => f.isCpu).length, 9);
 
   manager.startAuction(created.roomCode, hostId, 1000);
-  manager.tick(3000);
+  manager.tick(6500);
   const afterCpuTick = manager.getSnapshot(created.roomCode)!;
   assert.ok(afterCpuTick.currentBidCr !== null);
   assert.ok(afterCpuTick.highestBidderFranchiseId !== null);
@@ -1073,7 +1073,7 @@ test('rebidPlayer is host-only, refunds sold purse + RTM card, cancels pending t
   let guard = 0;
   while (snap.phase === 'LIVE' && snap.currentPlayer?.formerFranchiseId !== 'MI' && guard < 40) {
     manager.settleNow(created.roomCode, hostId, now);
-    manager.tick(now + 2500);
+    manager.tick(now + 3000);
     snap = manager.getSnapshot(created.roomCode)!;
     now += 4000;
     guard++;
@@ -1086,7 +1086,7 @@ test('rebidPlayer is host-only, refunds sold purse + RTM card, cancels pending t
   manager.settleNow(created.roomCode, hostId, now + 500);
   manager.respondRtm(created.roomCode, hostId, 'USE_RTM', undefined, now + 800);
   manager.respondRtm(created.roomCode, cskId, 'KEEP_BID', undefined, now + 1100);
-  manager.tick(now + 3600);
+  manager.tick(now + 6100);
 
   const afterRtmSale = manager.getSnapshot(created.roomCode)!;
   const interruptedPlayer = afterRtmSale.currentPlayer!;
@@ -1123,12 +1123,12 @@ test('rebidPlayer is host-only, refunds sold purse + RTM card, cancels pending t
 
   // End auction and confirm rebid reopens COMPLETED room and clears confirmed lineups
   manager.settleNow(created.roomCode, hostId, now + 5000);
-  manager.tick(now + 7500);
-  const completed = manager.endAuction(created.roomCode, hostId, now + 8000);
+  manager.tick(now + 8200);
+  const completed = manager.endAuction(created.roomCode, hostId, now + 8500);
   assert.equal(completed.phase, 'COMPLETED');
   assert.equal(completed.unsoldIds.includes(rtmPlayer.id), true);
 
-  const reopened = manager.rebidPlayer(created.roomCode, hostId, rtmPlayer.id, now + 8500);
+  const reopened = manager.rebidPlayer(created.roomCode, hostId, rtmPlayer.id, now + 9000);
   assert.equal(reopened.phase, 'LIVE');
   assert.equal(reopened.currentPlayer?.id, rtmPlayer.id);
   assert.equal(reopened.unsoldIds.includes(rtmPlayer.id), false);
