@@ -1134,3 +1134,91 @@ test('rebidPlayer is host-only, refunds sold purse + RTM card, cancels pending t
   assert.equal(reopened.unsoldIds.includes(rtmPlayer.id), false);
   assert.equal(Object.keys(reopened.confirmedLineups).length, 0);
 });
+
+test('kickParticipant is host-only, blocks self-kick, removes user, restores seat, and setParticipantReady updates ready state', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'HostBoss',
+    mode: 'mini_2027',
+    visibility: 'private',
+    franchiseId: 'MI',
+  });
+  const { clientId: guestId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'RivalGuest',
+    franchiseId: 'CSK',
+  });
+  const { clientId: specId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'SpecViewer',
+    franchiseId: null,
+    asSpectator: true,
+  });
+
+  // setParticipantReady toggles isReady on snapshot
+  const readySnap = manager.setParticipantReady(created.roomCode, guestId, true, 1200);
+  assert.equal(readySnap.participants.find((p) => p.clientId === guestId)?.isReady, true);
+  assert.equal(readySnap.participants.find((p) => p.clientId === hostId)?.isReady, undefined);
+
+  // Non-host cannot kick
+  assert.throws(
+    () => manager.kickParticipant(created.roomCode, guestId, specId, 1300),
+    /host/i
+  );
+
+  // Host cannot kick self
+  assert.throws(
+    () => manager.kickParticipant(created.roomCode, hostId, hostId, 1400),
+    /cannot kick yourself/i
+  );
+
+  // With cpuAutoFill=true (default), kicking CSK owner hands seat back to CPU rival
+  const { targetName, snapshot: afterKickCpu } = manager.kickParticipant(
+    created.roomCode,
+    hostId,
+    guestId,
+    1500
+  );
+  assert.equal(targetName, 'RivalGuest');
+  assert.equal(afterKickCpu.participants.some((p) => p.clientId === guestId), false);
+  assert.equal(afterKickCpu.franchises.CSK.ownerClientId, null);
+  assert.equal(afterKickCpu.franchises.CSK.isCpu, true);
+  assert.equal(afterKickCpu.franchises.CSK.ownerName, 'CSK CPU Rival');
+  assert.match(afterKickCpu.feed[0]?.message ?? '', /removed RivalGuest.*from the room/i);
+
+  // Disable cpuAutoFill, join another owner, kick them -> seat becomes open (null)
+  manager.setCpuAutoFill(created.roomCode, hostId, false);
+  const { clientId: tempId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'TempOwner',
+    franchiseId: 'RCB',
+  });
+  const { snapshot: afterKickOpen } = manager.kickParticipant(
+    created.roomCode,
+    hostId,
+    tempId,
+    1800
+  );
+  assert.equal(afterKickOpen.participants.some((p) => p.clientId === tempId), false);
+  assert.equal(afterKickOpen.franchises.RCB.ownerClientId, null);
+  assert.equal(afterKickOpen.franchises.RCB.isCpu, false);
+  assert.equal(afterKickOpen.franchises.RCB.ownerName, null);
+
+  // Host can also kick spectators and even after ending the auction (COMPLETED)
+  manager.startAuction(created.roomCode, hostId, 2000);
+  manager.endAuction(created.roomCode, hostId, 2500);
+  const { snapshot: afterSpecKick } = manager.kickParticipant(
+    created.roomCode,
+    hostId,
+    specId,
+    2600
+  );
+  assert.equal(afterSpecKick.participants.some((p) => p.clientId === specId), false);
+  assert.equal(afterSpecKick.participants.length, 1);
+
+  // Post-auction chat still works in COMPLETED phase
+  const afterChat = manager.addChatMessage(created.roomCode, hostId, 'GG everyone!');
+  assert.equal(afterChat.feed[0]?.type, 'chat');
+  assert.equal(afterChat.feed[0]?.message, 'GG everyone!');
+});
+

@@ -7,6 +7,7 @@ import {
   Eye,
   FastForward,
   Gavel,
+  HelpCircle,
   Link2,
   MessageSquare,
   Mic,
@@ -49,7 +50,9 @@ import { soundFx } from '../utils/soundFx';
 import { FilteredChatText } from './FilteredChatText';
 import { FinalLeaderboard } from './FinalLeaderboard';
 import { FranchiseCrest } from './FranchiseCrest';
+import { KickUserButton } from './KickUserButton';
 import { PlayingXIBuilder } from './PlayingXIBuilder';
+import { PostAuctionChat } from './PostAuctionChat';
 import { TradeCenterPanel } from './TradeCenterPanel';
 import { AuctionBallroom3D } from './auction3d/AuctionBallroom3D';
 import {
@@ -117,6 +120,8 @@ interface LiveAuctionViewProps {
   }) => void;
   onCommentTrade: (params: { tradeId: string; message: string }) => void;
   onSendChat: (message: string) => void;
+  onKickParticipant: (targetClientId: string) => void;
+  onOpenGuide: () => void;
   onInspectFranchise: (franchiseId: FranchiseId) => void;
   onOpenDirector: () => void;
   onClearError: () => void;
@@ -153,6 +158,8 @@ export function LiveAuctionView({
   onRespondTrade,
   onCommentTrade,
   onSendChat,
+  onKickParticipant,
+  onOpenGuide,
   onInspectFranchise,
   onOpenDirector,
   onClearError,
@@ -172,6 +179,7 @@ export function LiveAuctionView({
   const [linkCopied, setLinkCopied] = useState(false);
   const [shareOrigin, setShareOrigin] = useState<string | null>(null);
   const [showRestartConfirm, setShowRestartConfirm] = useState(false);
+  const [showCompletedUsers, setShowCompletedUsers] = useState(false);
   const [stageMode, setStageMode] = useState<'3d' | 'cinema' | 'classic'>('3d');
 
   useEffect(() => {
@@ -820,6 +828,29 @@ export function LiveAuctionView({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="open-room-guide-btn"
+              onClick={onOpenGuide}
+              aria-label="Open controls and modes guide"
+              className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-3.5 py-2.5 text-xs font-semibold text-slate-200 hover:border-amber-500 hover:text-white"
+            >
+              <HelpCircle className="h-3.5 w-3.5 text-amber-400" />
+              Guide
+            </button>
+            <button
+              type="button"
+              data-testid="completed-users-toggle-btn"
+              onClick={() => setShowCompletedUsers((v) => !v)}
+              className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-3.5 py-2.5 text-xs font-semibold transition-colors ${
+                showCompletedUsers
+                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                  : 'border-slate-700 bg-[#0B111E] text-slate-200 hover:border-amber-500 hover:text-white'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5 text-emerald-400" />
+              Users ({onlineParticipantsCount}/{room.participants.length})
+            </button>
             {isHost && (
               <>
                 <button
@@ -851,24 +882,88 @@ export function LiveAuctionView({
           </div>
         </div>
 
-        {/* Live Multiplayer Ratings Leaderboard */}
-        <FinalLeaderboard
-          confirmedLineups={room.confirmedLineups ?? {}}
-          teams={Object.fromEntries(
-            FRANCHISES.map((f) => [
-              f.id,
-              {
-                franchiseId: f.id,
-                ownerName: room.franchises[f.id].ownerName,
-                isCpu: room.franchises[f.id].isCpu,
-                isMe: me?.franchiseId === f.id,
-              },
-            ])
-          ) as Record<FranchiseId, { franchiseId: FranchiseId; ownerName: string | null; isCpu: boolean; isMe: boolean }>}
-          playerById={playerById}
-          selectedFranchiseId={xiFranchiseId}
-          onSelectFranchise={(fid) => setXiFranchiseId(fid)}
-        />
+        {showCompletedUsers && (
+          <section
+            data-testid="completed-users-panel"
+            className="rounded-xl border border-slate-800 bg-[#131C2E] p-4"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-bold text-white">
+                <Users className="h-4 w-4 text-emerald-400" />
+                Users in Room ({onlineParticipantsCount}/{room.participants.length} Online)
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowCompletedUsers(false)}
+                className="cursor-pointer text-xs font-semibold text-slate-400 hover:text-white"
+              >
+                Hide
+              </button>
+            </div>
+            <ul className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {room.participants.map((p) => (
+                <li
+                  key={p.clientId}
+                  data-testid={`completed-roster-user-${p.clientId}`}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0B111E]/80 px-3 py-2 text-xs"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        p.isConnected ? 'bg-emerald-400' : 'bg-rose-400'
+                      }`}
+                    />
+                    <span className="truncate font-medium text-slate-200">
+                      {p.name}
+                      {p.isHost ? ' (Host)' : ''}
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2 font-mono text-[11px]">
+                    <span className="text-slate-400">{p.franchiseId ?? 'Spectator'}</span>
+                    {isHost && p.clientId !== clientId && (
+                      <KickUserButton
+                        targetClientId={p.clientId}
+                        targetName={p.name}
+                        onKick={onKickParticipant}
+                        compact
+                      />
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {/* Live Multiplayer Ratings Leaderboard + Persistent Post-Auction Room Chat */}
+        <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-[1fr_340px]">
+          <div className="min-w-0">
+            <FinalLeaderboard
+              confirmedLineups={room.confirmedLineups ?? {}}
+              teams={Object.fromEntries(
+                FRANCHISES.map((f) => [
+                  f.id,
+                  {
+                    franchiseId: f.id,
+                    ownerName: room.franchises[f.id].ownerName,
+                    isCpu: room.franchises[f.id].isCpu,
+                    isMe: me?.franchiseId === f.id,
+                  },
+                ])
+              ) as Record<FranchiseId, { franchiseId: FranchiseId; ownerName: string | null; isCpu: boolean; isMe: boolean }>}
+              playerById={playerById}
+              selectedFranchiseId={xiFranchiseId}
+              onSelectFranchise={(fid) => setXiFranchiseId(fid)}
+            />
+          </div>
+          <PostAuctionChat
+            room={room}
+            blurSwears={blurSwears}
+            onToggleBlurSwears={onToggleBlurSwears}
+            onSendChat={onSendChat}
+          />
+        </div>
 
         {/* Post-Auction Best Playing XI Drag-and-Drop & AI Rating */}
         <section className="space-y-3">
@@ -1166,6 +1261,18 @@ export function LiveAuctionView({
               <Link2 className="h-3.5 w-3.5 text-amber-400" />
             )}
             <span>{linkCopied ? 'Copied' : 'Invite'}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-room-guide-btn"
+            onClick={onOpenGuide}
+            title="Open controls and modes guide"
+            aria-label="Open controls and modes guide"
+            className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-2.5 py-2 text-xs font-semibold text-slate-300 transition-colors hover:border-amber-500 hover:text-white"
+          >
+            <HelpCircle className="h-3.5 w-3.5 text-amber-400" />
+            <span>Guide</span>
           </button>
 
           <button
@@ -2468,12 +2575,25 @@ export function LiveAuctionView({
                             {p.name}
                             {p.isHost ? ' (Host)' : ''}
                           </span>
+                          {p.isReady && (
+                            <span className="shrink-0 rounded border border-emerald-500/50 bg-emerald-500/15 px-1 py-0.2 text-[9px] font-bold text-emerald-300">
+                              Ready
+                            </span>
+                          )}
                         </span>
                         <span className="flex shrink-0 items-center gap-2 font-mono">
                           <span className="text-slate-400">{p.franchiseId ?? 'Spectator'}</span>
                           <span className={p.isConnected ? 'text-emerald-400' : 'text-rose-400'}>
                             {p.isConnected ? 'Online' : 'Offline'}
                           </span>
+                          {isHost && p.clientId !== clientId && (
+                            <KickUserButton
+                              targetClientId={p.clientId}
+                              targetName={p.name}
+                              onKick={onKickParticipant}
+                              compact
+                            />
+                          )}
                         </span>
                       </li>
                     ))}

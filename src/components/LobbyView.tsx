@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, Download, Eye, Gavel, Link2, Send, ShieldCheck, Users } from 'lucide-react';
+import { Check, Copy, Download, Eye, Gavel, HelpCircle, Link2, Send, ShieldCheck, Users } from 'lucide-react';
 import {
   CUSTOM_RULE_BOUNDS,
   formatCr,
@@ -11,6 +11,7 @@ import type { FranchiseId, RoomSnapshot, SavedAuctionSession } from '../shared/t
 import { buildRoomInviteUrl, copyTextToClipboard } from '../utils/shareLink';
 import { FilteredChatText } from './FilteredChatText';
 import { FranchiseCrest } from './FranchiseCrest';
+import { KickUserButton } from './KickUserButton';
 
 interface LobbyViewProps {
   room: RoomSnapshot;
@@ -33,6 +34,8 @@ interface LobbyViewProps {
   onClearSavedNotice: () => void;
   onStartAuction: () => void;
   onSendChat: (message: string) => void;
+  onKickParticipant: (targetClientId: string) => void;
+  onOpenGuide: () => void;
   onInspectFranchise: (franchiseId: FranchiseId) => void;
   onClearError: () => void;
 }
@@ -52,6 +55,8 @@ export function LobbyView({
   onClearSavedNotice,
   onStartAuction,
   onSendChat,
+  onKickParticipant,
+  onOpenGuide,
   onInspectFranchise,
   onClearError,
 }: LobbyViewProps) {
@@ -151,7 +156,7 @@ export function LobbyView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 lg:justify-end">
           <div className="flex flex-wrap items-center gap-2.5 rounded-lg border border-slate-700 bg-[#0B111E] px-4 py-2.5">
             <div className="mr-1">
               <div className="text-[10px] font-medium text-slate-400">Room Code</div>
@@ -177,6 +182,17 @@ export function LobbyView({
             >
               {linkCopied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Link2 className="h-3.5 w-3.5" />}
               {linkCopied ? 'Link Copied' : 'Invite Link'}
+            </button>
+            <button
+              type="button"
+              data-testid="open-room-guide-btn"
+              onClick={onOpenGuide}
+              aria-label="Open controls and modes guide"
+              title="Game controls and modes guide"
+              className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors hover:border-amber-500 hover:text-white"
+            >
+              <HelpCircle className="h-3.5 w-3.5 text-amber-400" />
+              Guide
             </button>
           </div>
 
@@ -568,12 +584,28 @@ export function LobbyView({
                       {p.name}
                       {p.isHost ? ' (Host)' : ''}
                     </span>
+                    {p.isReady && (
+                      <span
+                        data-testid={`lobby-ready-badge-${p.clientId}`}
+                        className="shrink-0 rounded border border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300"
+                      >
+                        Ready
+                      </span>
+                    )}
                   </span>
                   <span className="flex shrink-0 items-center gap-2 font-mono">
                     <span className="text-slate-400">{p.franchiseId ?? 'Spectator'}</span>
                     <span className={p.isConnected ? 'text-emerald-400' : 'text-rose-400'}>
                       {p.isConnected ? 'Online' : 'Offline'}
                     </span>
+                    {isHost && p.clientId !== clientId && (
+                      <KickUserButton
+                        targetClientId={p.clientId}
+                        targetName={p.name}
+                        onKick={onKickParticipant}
+                        compact
+                      />
+                    )}
                   </span>
                 </li>
               ))}

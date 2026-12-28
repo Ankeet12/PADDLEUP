@@ -23,6 +23,7 @@ type ServerMessage =
   | { type: 'room:state'; snapshot: RoomSnapshot }
   | { type: 'room:exported'; session: SavedAuctionSession }
   | { type: 'room:error'; message: string }
+  | { type: 'room:kicked'; roomCode: string; message: string }
   | { type: 'room:session_expired'; message: string };
 
 const STORAGE_KEY = 'ipl_auction_session_v1';
@@ -214,6 +215,20 @@ export function useAuctionSocket() {
           } else if (msg.type === 'room:error') {
             pendingResumeSourceCodeRef.current = null;
             setError(msg.message);
+          } else if (msg.type === 'room:kicked') {
+            try {
+              sessionStorage.removeItem(STORAGE_KEY);
+              localStorage.removeItem(LAST_SESSION_KEY);
+            } catch {
+              // Ignore
+            }
+            pendingResumeSourceCodeRef.current = null;
+            activeResumeSourceRef.current = null;
+            lastAutoSaveSigRef.current = '';
+            setLastSavedSession(null);
+            setClientId(null);
+            setRoom(null);
+            setError(msg.message);
           } else if (msg.type === 'room:session_expired') {
             try {
               sessionStorage.removeItem(STORAGE_KEY);
@@ -367,6 +382,14 @@ export function useAuctionSocket() {
 
   const startAuction = useCallback(() => send({ type: 'room:start' }), [send]);
   const restartRoom = useCallback(() => send({ type: 'room:restart' }), [send]);
+  const kickParticipant = useCallback(
+    (targetClientId: string) => send({ type: 'room:kick', targetClientId }),
+    [send]
+  );
+  const setReady = useCallback(
+    (ready: boolean) => send({ type: 'room:set_ready', ready }),
+    [send]
+  );
   const exportSession = useCallback(() => send({ type: 'room:export' }), [send]);
   const clearSavedNotice = useCallback(() => setLastSavedSession(null), []);
   const placeBid = useCallback(
@@ -457,6 +480,8 @@ export function useAuctionSocket() {
     updateRoomRules,
     startAuction,
     restartRoom,
+    kickParticipant,
+    setReady,
     exportSession,
     placeBid,
     passPlayer,

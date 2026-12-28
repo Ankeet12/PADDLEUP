@@ -770,6 +770,55 @@ export class RoomManager {
     return snapshot;
   }
 
+  public kickParticipant(
+    roomCode: string,
+    hostClientId: string,
+    targetClientId: string,
+    nowMs = Date.now()
+  ): { targetName: string; snapshot: RoomSnapshot } {
+    const room = this.requireRoom(roomCode);
+    this.requireHost(room, hostClientId);
+    if (hostClientId === targetClientId) {
+      throw new Error('You cannot kick yourself from the room.');
+    }
+    const target = room.participants.get(targetClientId);
+    if (!target) {
+      throw new Error('That user is no longer in this room.');
+    }
+    const host = room.participants.get(hostClientId);
+    const seatLabel = target.franchiseId
+      ? ` (${FRANCHISE_MAP[target.franchiseId].shortName})`
+      : ' (Spectator)';
+    const targetName = target.name;
+
+    this.releaseParticipantFromRoom(
+      room,
+      target,
+      `${host?.name ?? 'Host'} removed ${targetName}${seatLabel} from the room.`
+    );
+    room.lastActivityAtMs = nowMs;
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    this.onPublicListChange?.();
+    return { targetName, snapshot };
+  }
+
+  public setParticipantReady(
+    roomCode: string,
+    clientId: string,
+    ready: boolean,
+    nowMs = Date.now()
+  ): RoomSnapshot {
+    const room = this.requireRoom(roomCode);
+    const participant = this.requireParticipant(room, clientId);
+    participant.isReady = Boolean(ready);
+    room.lastActivityAtMs = nowMs;
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    return snapshot;
+  }
+
   public updateRoomRules(
     roomCode: string,
     clientId: string,

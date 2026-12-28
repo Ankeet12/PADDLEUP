@@ -5,12 +5,15 @@ import { LobbyView } from './components/LobbyView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PreviousGamesModal } from './components/PreviousGamesModal';
 import { SetupView } from './components/SetupView';
+import { hasSeenRoomGuide, markRoomGuideSeen, RoomGuideModal } from './components/RoomGuideModal';
 import { SisterModesModal } from './components/SisterModesModal';
 import { SquadDrawerModal } from './components/SquadDrawerModal';
 import { TopNav, type ActiveNavSection } from './components/TopNav';
 import { useAuctionSocket } from './hooks/useAuctionSocket';
 import { getPoolForMode } from './shared/playerPool';
 import type { AuctionPlayer, FranchiseId } from './shared/types';
+import { auctioneerVoice } from './utils/auctioneerVoice';
+import { soundFx } from './utils/soundFx';
 
 const CHAT_BLUR_STORAGE_KEY = 'ipl_chat_blur_swears_v1';
 
@@ -56,12 +59,16 @@ export default function App() {
     respondTrade,
     commentTrade,
     sendChat,
+    kickParticipant,
+    setReady,
   } = useAuctionSocket();
 
   const [inspectedFranchise, setInspectedFranchise] = useState<FranchiseId | null>(null);
   const [showDirector, setShowDirector] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [showRoomGuide, setShowRoomGuide] = useState(false);
   const [initialHistoryCode, setInitialHistoryCode] = useState<string | null>(null);
+  const guideCheckedRoomRef = useRef<string | null>(null);
   const [inviteRoomCode, setInviteRoomCode] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     const raw = new URLSearchParams(window.location.search).get('room')?.trim().toUpperCase();
@@ -117,6 +124,33 @@ export default function App() {
       });
     }
   }, [connected, room, createRoom]);
+
+  // Auto-open the first-time Room Guide modal when entering a room for new users
+  useEffect(() => {
+    if (!room || !clientId) {
+      guideCheckedRoomRef.current = null;
+      setShowRoomGuide(false);
+      return;
+    }
+    if (guideCheckedRoomRef.current === room.roomCode) return;
+    guideCheckedRoomRef.current = room.roomCode;
+    if (!hasSeenRoomGuide()) {
+      setShowRoomGuide(true);
+    }
+  }, [room, clientId]);
+
+  const handleSkipRoomGuide = () => {
+    markRoomGuideSeen();
+    setShowRoomGuide(false);
+  };
+
+  const handleReadyFromGuide = () => {
+    markRoomGuideSeen();
+    setShowRoomGuide(false);
+    soundFx.unlock();
+    auctioneerVoice.unlock();
+    setReady(true);
+  };
 
   const pool = useMemo(() => {
     if (!room) return [];
@@ -239,6 +273,8 @@ export default function App() {
           onClearSavedNotice={clearSavedNotice}
           onStartAuction={startAuction}
           onSendChat={sendChat}
+          onKickParticipant={kickParticipant}
+          onOpenGuide={() => setShowRoomGuide(true)}
           onInspectFranchise={(fid) => setInspectedFranchise(fid)}
           onClearError={clearError}
         />
@@ -272,6 +308,8 @@ export default function App() {
           onRespondTrade={respondTrade}
           onCommentTrade={commentTrade}
           onSendChat={sendChat}
+          onKickParticipant={kickParticipant}
+          onOpenGuide={() => setShowRoomGuide(true)}
           onInspectFranchise={(fid) => setInspectedFranchise(fid)}
           onOpenDirector={() => setShowDirector(true)}
           onClearError={clearError}
@@ -324,6 +362,16 @@ export default function App() {
           onExportSessionJson={exportSavedSessionJson}
           onDeleteSession={deleteSavedSession}
           onClearAll={clearSavedSessions}
+        />
+      )}
+
+      {showRoomGuide && room && (
+        <RoomGuideModal
+          roomCode={room.roomCode}
+          mode={room.mode}
+          isHost={Boolean(clientId && room.hostClientId === clientId)}
+          onSkip={handleSkipRoomGuide}
+          onReady={handleReadyFromGuide}
         />
       )}
 

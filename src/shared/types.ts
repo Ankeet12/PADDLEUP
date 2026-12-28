@@ -87,6 +87,7 @@ export interface RoomParticipant {
   isSpectator: boolean;
   isHost: boolean;
   isConnected: boolean;
+  isReady?: boolean;
 }
 
 export interface BidFeedEvent {

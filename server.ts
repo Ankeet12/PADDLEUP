@@ -181,6 +181,8 @@ type ClientIncomingMessage =
     }
   | { type: 'room:start' }
   | { type: 'room:restart' }
+  | { type: 'room:kick'; targetClientId: string }
+  | { type: 'room:set_ready'; ready: boolean }
   | { type: 'room:export' }
   | { type: 'auction:bid'; customAmountCr?: number }
   | { type: 'auction:pass' }
@@ -569,6 +571,32 @@ async function startServer() {
               roomManager.startAuction(roomCode, clientId);
             } else if (msg.type === 'room:restart') {
               roomManager.restartRoom(roomCode, clientId);
+            } else if (msg.type === 'room:kick') {
+              roomManager.kickParticipant(roomCode, clientId, msg.targetClientId);
+              const kickedPayload = JSON.stringify({
+                type: 'room:kicked',
+                roomCode,
+                message: `You were removed from Room ${roomCode} by the host.`,
+              });
+              const listPayload = JSON.stringify({
+                type: 'rooms:public_list',
+                rooms: roomManager.getPublicRooms(),
+              });
+              for (const [otherWs, otherMeta] of socketMetas.entries()) {
+                if (
+                  otherMeta.roomCode === roomCode &&
+                  otherMeta.clientId === msg.targetClientId
+                ) {
+                  otherMeta.roomCode = null;
+                  otherMeta.clientId = null;
+                  if (otherWs.readyState === WebSocket.OPEN) {
+                    otherWs.send(kickedPayload);
+                    otherWs.send(listPayload);
+                  }
+                }
+              }
+            } else if (msg.type === 'room:set_ready') {
+              roomManager.setParticipantReady(roomCode, clientId, Boolean(msg.ready));
             } else if (msg.type === 'room:export') {
               const session = roomManager.exportRoomSession(roomCode, clientId);
               ws.send(JSON.stringify({ type: 'room:exported', session }));
