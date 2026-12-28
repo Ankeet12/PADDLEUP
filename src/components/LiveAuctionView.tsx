@@ -968,19 +968,35 @@ export function LiveAuctionView({
         {/* Post-Auction Best Playing XI Drag-and-Drop & AI Rating */}
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2
-              className="text-xl font-bold text-white"
-              style={{ fontFamily: 'var(--font-display)' }}
-            >
-              Post-Auction Playing XI Builder &amp; Rating
-            </h2>
+            <div>
+              <h2
+                className="text-xl font-bold text-white"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                Post-Auction Playing XI Builder &amp; Rating
+              </h2>
+              {isHost && (
+                <p className="mt-0.5 text-xs text-slate-400">
+                  As host, you can customize any live user&apos;s final Best Playing XI &amp;
+                  Impact Subs (#12 / #13) before or after they confirm.
+                </p>
+              )}
+            </div>
             <div className="grid grid-cols-5 gap-1.5 sm:grid-cols-10">
               {FRANCHISES.map((f) => {
                 const isLocked = Boolean(room.confirmedLineups?.[f.id]);
+                const fState = room.franchises[f.id];
+                const isHumanTeam = !fState.isCpu && Boolean(fState.ownerClientId);
                 return (
                   <button
                     key={f.id}
                     type="button"
+                    data-testid={`xi-tab-${f.id}`}
+                    title={
+                      isHumanTeam && isHost
+                        ? `${f.shortName} (${fState.ownerName} — Host can customize)`
+                        : f.name
+                    }
                     onClick={() => setXiFranchiseId(f.id)}
                     className={`cursor-pointer rounded-md border px-2.5 py-1 font-mono text-[11px] font-bold transition-colors ${
                       xiFranchiseId === f.id
@@ -997,20 +1013,30 @@ export function LiveAuctionView({
               })}
             </div>
           </div>
-          <PlayingXIBuilder
-            franchiseId={xiFranchiseId}
-            roster={activeXiRoster}
-            storageKey={`room:${room.roomCode}`}
-            remoteConfirmed={room.confirmedLineups?.[xiFranchiseId] ?? null}
-            canEdit={Boolean(!me?.isSpectator && me?.franchiseId === xiFranchiseId)}
-            ownerLabel={activeXiFranchiseState.ownerName}
-            onConfirm={(payload) =>
-              onConfirmLineup({
-                franchiseId: xiFranchiseId,
-                ...payload,
-              })
-            }
-          />
+          {(() => {
+            const isActiveHumanTeam =
+              !activeXiFranchiseState.isCpu && Boolean(activeXiFranchiseState.ownerClientId);
+            return (
+              <PlayingXIBuilder
+                franchiseId={xiFranchiseId}
+                roster={activeXiRoster}
+                storageKey={`room:${room.roomCode}`}
+                remoteConfirmed={room.confirmedLineups?.[xiFranchiseId] ?? null}
+                canEdit={Boolean(
+                  (!me?.isSpectator && me?.franchiseId === xiFranchiseId) ||
+                    (isHost && isActiveHumanTeam)
+                )}
+                canCustomizeConfirmed={Boolean(isHost && isActiveHumanTeam)}
+                ownerLabel={activeXiFranchiseState.ownerName}
+                onConfirm={(payload) =>
+                  onConfirmLineup({
+                    franchiseId: xiFranchiseId,
+                    ...payload,
+                  })
+                }
+              />
+            );
+          })()}
         </section>
 
         {topBuys.length > 0 && (

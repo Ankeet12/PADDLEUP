@@ -1803,10 +1803,13 @@ export class RoomManager {
     if (!franchise) {
       throw new Error('Franchise not found.');
     }
-    if (participant.isSpectator || participant.franchiseId !== payload.franchiseId) {
-      throw new Error('Only this franchise owner can confirm its Playing XI.');
+    const isHumanOwned = !franchise.isCpu && Boolean(franchise.ownerClientId);
+    const isHostOnLiveUser = room.hostClientId === clientId && isHumanOwned;
+    const isOwner = !participant.isSpectator && participant.franchiseId === payload.franchiseId;
+    if (!isOwner && !isHostOnLiveUser) {
+      throw new Error('Only this franchise owner or the host can confirm its Playing XI.');
     }
-    if (room.confirmedLineups[payload.franchiseId]) {
+    if (room.confirmedLineups[payload.franchiseId] && !isHostOnLiveUser) {
       throw new Error('This franchise lineup is already confirmed and locked.');
     }
 
@@ -1861,6 +1864,9 @@ export class RoomManager {
     const impactBowl = bowlId ? rosterById.get(bowlId)! : null;
     const report = ratePlayingXI(xiPlayers, impactBat, impactBowl, roster);
 
+    const wasAlreadyConfirmed = Boolean(room.confirmedLineups[payload.franchiseId]);
+    const isHostOverride = isHostOnLiveUser && (!isOwner || wasAlreadyConfirmed);
+
     room.confirmedLineups[payload.franchiseId] = {
       franchiseId: payload.franchiseId,
       xiIds,
@@ -1876,7 +1882,7 @@ export class RoomManager {
       projectedTotal: report.projectedTotal,
       strengths: report.strengths,
       weaknesses: report.weaknesses,
-      confirmedByName: participant.name,
+      confirmedByName: isHostOverride ? `${participant.name} (Host)` : participant.name,
       confirmedAt: nowMs,
       isCpuAuto: false,
     };
@@ -1885,7 +1891,9 @@ export class RoomManager {
       type: 'system',
       franchiseId: payload.franchiseId,
       ownerName: participant.name,
-      message: `${participant.name} locked ${payload.franchiseId}'s Best XI + Impact (${report.overallScore.toFixed(1)}/10 · ${report.grade})!`,
+      message: isHostOverride
+        ? `${participant.name} (Host) updated ${payload.franchiseId}'s Best XI + Impact (${report.overallScore.toFixed(1)}/10 · ${report.grade})!`
+        : `${participant.name} locked ${payload.franchiseId}'s Best XI + Impact (${report.overallScore.toFixed(1)}/10 · ${report.grade})!`,
     });
 
     const snapshot = this.toSnapshot(room, nowMs);

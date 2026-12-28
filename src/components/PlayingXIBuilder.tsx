@@ -6,6 +6,7 @@ import {
   Flame,
   GripVertical,
   Lock,
+  Pencil,
   Shield,
   Sparkles,
   Star,
@@ -27,6 +28,7 @@ interface PlayingXIBuilderProps {
   storageKey?: string;
   remoteConfirmed?: ConfirmedLineup | null;
   canEdit?: boolean;
+  canCustomizeConfirmed?: boolean;
   ownerLabel?: string | null;
   onConfirm?: (payload: {
     xiIds: string[];
@@ -140,6 +142,7 @@ export function PlayingXIBuilder({
   storageKey = 'default',
   remoteConfirmed = null,
   canEdit = true,
+  canCustomizeConfirmed = false,
   ownerLabel = null,
   onConfirm,
 }: PlayingXIBuilderProps) {
@@ -149,6 +152,13 @@ export function PlayingXIBuilder({
     drafts: readStoredDrafts(fullStorageKey),
   }));
   const [dragState, setDragState] = useState<DragPayload | null>(null);
+  const [overrideDraft, setOverrideDraft] = useState<SavedLineup | null>(null);
+
+  // Reset AI override editor when switching franchises
+  useEffect(() => {
+    setOverrideDraft(null);
+    setDragState(null);
+  }, [franchiseId]);
 
   // Reload drafts cleanly when storage context changes (e.g. Room Squads vs 2027 Retained)
   useEffect(() => {
@@ -171,7 +181,12 @@ export function PlayingXIBuilder({
     draftState.key === fullStorageKey ? draftState.drafts : readStoredDrafts(fullStorageKey);
   const storedForTeam = activeDrafts[franchiseId];
 
+  const isEditingOverride = Boolean(canCustomizeConfirmed && remoteConfirmed && overrideDraft);
+
   const currentLineup = useMemo<SavedLineup>(() => {
+    if (isEditingOverride && overrideDraft) {
+      return reconcileLineup(overrideDraft, rosterIds, playerMap);
+    }
     if (remoteConfirmed) {
       return {
         xiIds: remoteConfirmed.xiIds,
@@ -185,13 +200,25 @@ export function PlayingXIBuilder({
       return reconcileLineup(storedForTeam, rosterIds, playerMap);
     }
     return buildSuggestedLineup(roster);
-  }, [remoteConfirmed, storedForTeam, rosterIds, playerMap, roster]);
+  }, [isEditingOverride, overrideDraft, remoteConfirmed, storedForTeam, rosterIds, playerMap, roster]);
 
   const { xiIds, impactBatSecondId, impactBowlSecondId, isCustom } = currentLineup;
-  const isConfirmed = Boolean(remoteConfirmed) || currentLineup.isConfirmed;
-  const isWaitingForOtherOwner = !isConfirmed && !canEdit;
+  const isServerConfirmed = Boolean(remoteConfirmed);
+  const isConfirmed = isEditingOverride
+    ? false
+    : isServerConfirmed || currentLineup.isConfirmed;
+  const effectiveCanEdit = isEditingOverride ? true : canEdit;
+  const isWaitingForOtherOwner = !isServerConfirmed && !isConfirmed && !effectiveCanEdit;
 
   const commitLineup = (updater: (prev: SavedLineup) => SavedLineup) => {
+    if (isEditingOverride) {
+      setOverrideDraft((prev) => {
+        if (!prev) return prev;
+        const base = reconcileLineup(prev, rosterIds, playerMap);
+        return updater({ ...base, isConfirmed: false });
+      });
+      return;
+    }
     if (!canEdit || remoteConfirmed) return;
     setDraftState((prev) => {
       const baseDrafts = prev.key === fullStorageKey ? prev.drafts : readStoredDrafts(fullStorageKey);
@@ -262,10 +289,26 @@ export function PlayingXIBuilder({
   }, [remoteConfirmed, isConfirmed, xiPlayers, impactBatSecondPlayer, impactBowlSecondPlayer, roster]);
 
   const requiredXi = Math.min(11, roster.length);
-  const canConfirm = canEdit && !isConfirmed && xiPlayers.length > 0 && xiPlayers.length >= requiredXi;
+  const canConfirm = effectiveCanEdit && !isConfirmed && xiPlayers.length > 0 && xiPlayers.length >= requiredXi;
+
+  const handleStartOverride = () => {
+    if (!canCustomizeConfirmed || !remoteConfirmed) return;
+    setOverrideDraft({
+      xiIds: [...remoteConfirmed.xiIds],
+      impactBatSecondId: remoteConfirmed.impactBatSecondId,
+      impactBowlSecondId: remoteConfirmed.impactBowlSecondId,
+      isCustom: true,
+      isConfirmed: false,
+    });
+  };
+
+  const handleCancelOverride = () => {
+    setOverrideDraft(null);
+    setDragState(null);
+  };
 
   const handleAutoPick = () => {
-    if (!canEdit || isConfirmed) return;
+    if (!effectiveCanEdit || isConfirmed) return;
     commitLineup(() => buildSuggestedLineup(roster));
   };
 
@@ -283,6 +326,7 @@ export function PlayingXIBuilder({
         isConfirmed: true,
       }));
     }
+    setOverrideDraft(null);
     setDragState(null);
   };
 
@@ -583,7 +627,13 @@ export function PlayingXIBuilder({
               {info.name} — Best Playing XI & Impact Subs
             </h3>
             <p className="text-xs text-slate-400">
-              {isConfirmed ? (
+              {isEditingOverride ? (
+                <>
+                  Customizing {ownerLabel ? `${ownerLabel}'s` : `${info.shortName}'s`} Best Playing
+                  XI &amp; Impact Subs (#12 / #13) as Host. Save below to update the live rating
+                  and leaderboard.
+                </>
+              ) : isConfirmed ? (
                 'Final lineup locked. Your AI Squad Rating is revealed below.'
               ) : (
                 <>
@@ -604,27 +654,52 @@ export function PlayingXIBuilder({
         </div>
 
         {isConfirmed ? (
-          <div
-            data-testid="xi-confirmed-badge"
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs font-bold text-emerald-300"
-          >
-            <Lock className="h-3.5 w-3.5" />
-            {remoteConfirmed?.isCpuAuto
-              ? 'CPU Auto-Confirmed'
-              : remoteConfirmed
-              ? `Confirmed by ${remoteConfirmed.confirmedByName}`
-              : 'Confirmed & Locked'}
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              data-testid="xi-confirmed-badge"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs font-bold text-emerald-300"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              {remoteConfirmed?.isCpuAuto
+                ? 'CPU Auto-Confirmed'
+                : remoteConfirmed
+                ? `Confirmed by ${remoteConfirmed.confirmedByName}`
+                : 'Confirmed & Locked'}
+            </div>
+            {canCustomizeConfirmed && remoteConfirmed && (
+              <button
+                type="button"
+                data-testid="edit-owner-xi-btn"
+                onClick={handleStartOverride}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-500/60 bg-amber-500/15 px-3.5 py-2 text-xs font-bold text-amber-300 transition-colors hover:bg-amber-500 hover:text-slate-950"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                Edit Squad (Host)
+              </button>
+            )}
           </div>
         ) : (
-          <button
-            type="button"
-            data-testid="autopick-xi-btn"
-            onClick={handleAutoPick}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-3.5 py-2 text-xs font-bold text-amber-400 transition-colors hover:border-amber-500 hover:text-amber-300"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            Auto-Pick Optimal XI
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isEditingOverride && (
+              <button
+                type="button"
+                data-testid="cancel-owner-xi-edit-btn"
+                onClick={handleCancelOverride}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-3.5 py-2 text-xs font-semibold text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
+              >
+                Cancel
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="autopick-xi-btn"
+              onClick={handleAutoPick}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-3.5 py-2 text-xs font-bold text-amber-400 transition-colors hover:border-amber-500 hover:text-amber-300"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Auto-Pick Optimal XI
+            </button>
+          </div>
         )}
       </div>
 
@@ -638,11 +713,12 @@ export function PlayingXIBuilder({
             <div>
               <div className="flex items-center gap-2 text-xs font-bold text-amber-400">
                 <Lock className="h-3.5 w-3.5" />
-                Rating Hidden Until Confirmed
+                {isEditingOverride ? 'Editing Final Squad (Host)' : 'Rating Hidden Until Confirmed'}
               </div>
               <p className="mt-2 text-xs leading-relaxed text-slate-300">
-                Finalize your batting order (#1–#11) and pick both situational Impact Subs. Your
-                score out of 10 is revealed only after you lock this lineup.
+                {isEditingOverride
+                  ? 'Adjust Starting XI (#1–#11) and dual Impact Subs (#12 / #13), then save to recompute the live leaderboard score.'
+                  : 'Finalize your batting order (#1–#11) and pick both situational Impact Subs. Your score out of 10 is revealed only after you lock this lineup.'}
               </p>
 
               <div className="mt-4 space-y-2 border-t border-slate-800 pt-3 font-mono text-[11px] tabular-nums">
@@ -690,11 +766,15 @@ export function PlayingXIBuilder({
                 className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <CheckCircle2 className="h-4 w-4" />
-                Confirm Best XI + Impact
+                {isEditingOverride ? 'Save Squad & Update Rating' : 'Confirm Best XI + Impact'}
               </button>
               <p className="mt-1.5 text-center text-[11px] text-slate-500">
                 {xiPlayers.length < requiredXi
-                  ? `Fill ${requiredXi - xiPlayers.length} more XI slot(s) to confirm.`
+                  ? `Fill ${requiredXi - xiPlayers.length} more XI slot(s) to ${
+                      isEditingOverride ? 'save' : 'confirm'
+                    }.`
+                  : isEditingOverride
+                  ? 'You can reopen and adjust this squad anytime.'
                   : 'Once confirmed, no changes can be made.'}
               </p>
             </div>

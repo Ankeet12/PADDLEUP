@@ -388,18 +388,6 @@ test('confirmPlayingXI syncs locked lineups and ratings server-side, auto-confir
   assert.ok(afterHost.confirmedLineups.RCB?.criteriaScores);
   assert.equal(Object.keys(afterHost.confirmedLineups.RCB!.criteriaScores!).length, 9);
 
-  // Re-confirming MI is permanently blocked
-  assert.throws(
-    () =>
-      manager.confirmPlayingXI(created.roomCode, hostId, {
-        franchiseId: 'MI',
-        xiIds: miRoster.map((p) => p.id).reverse(),
-        impactBatSecondId: null,
-        impactBowlSecondId: null,
-      }),
-    /already confirmed and locked/i
-  );
-
   // Guest confirms CSK -> now 10/10 confirmed
   const afterGuest = manager.confirmPlayingXI(
     created.roomCode,
@@ -413,6 +401,18 @@ test('confirmPlayingXI syncs locked lineups and ratings server-side, auto-confir
     4000
   );
   assert.equal(Object.keys(afterGuest.confirmedLineups).length, 10);
+
+  // Re-confirming CSK by non-host owner is permanently blocked
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(created.roomCode, guestId, {
+        franchiseId: 'CSK',
+        xiIds: cskRoster.map((p) => p.id).reverse(),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /already confirmed and locked/i
+  );
 
   // Export preserves confirmedLineups
   const exported = manager.exportRoomSession(created.roomCode, hostId, 5000);
@@ -1221,4 +1221,143 @@ test('kickParticipant is host-only, blocks self-kick, removes user, restores sea
   assert.equal(afterChat.feed[0]?.type, 'chat');
   assert.equal(afterChat.feed[0]?.message, 'GG everyone!');
 });
+
+test('Host can customize any live user final Best Playing XI + Impact Subs before or after confirmation while non-host and CPU squads stay locked', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'Aryan',
+    mode: 'mini_2027',
+    visibility: 'private',
+    franchiseId: 'MI',
+  });
+  const { clientId: guestId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Vikram',
+    franchiseId: 'CSK',
+  });
+
+  manager.startAuction(created.roomCode, hostId, 1000);
+  const completed = manager.endAuction(created.roomCode, hostId, 2000);
+
+  const miRoster = completed.franchises.MI.retainedPlayers;
+  const cskRoster = completed.franchises.CSK.retainedPlayers;
+  const rcbRoster = completed.franchises.RCB.retainedPlayers;
+  assert.equal(completed.franchises.RCB.isCpu, true);
+  assert.equal(completed.confirmedLineups.RCB?.isCpuAuto, true);
+
+  // Host CANNOT edit a CPU auto-confirmed rival squad (RCB)
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(created.roomCode, hostId, {
+        franchiseId: 'RCB',
+        xiIds: rcbRoster.map((p) => p.id),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /Only this franchise owner or the host/i
+  );
+
+  // Non-host owner CANNOT edit MI or CPU team RCB
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(created.roomCode, guestId, {
+        franchiseId: 'MI',
+        xiIds: miRoster.map((p) => p.id),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /Only this franchise owner or the host/i
+  );
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(created.roomCode, guestId, {
+        franchiseId: 'RCB',
+        xiIds: rcbRoster.map((p) => p.id),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /Only this franchise owner or the host/i
+  );
+
+  // Host CAN customize & confirm another live user's (CSK) unconfirmed squad
+  const cskXi1 = cskRoster.slice(0, 11).map((p) => p.id);
+  const afterHostOnCsk1 = manager.confirmPlayingXI(
+    created.roomCode,
+    hostId,
+    {
+      franchiseId: 'CSK',
+      xiIds: cskXi1,
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    3000
+  );
+  assert.deepEqual(afterHostOnCsk1.confirmedLineups.CSK?.xiIds, cskXi1);
+  assert.equal(afterHostOnCsk1.confirmedLineups.CSK?.isCpuAuto, false);
+  assert.equal(afterHostOnCsk1.confirmedLineups.CSK?.confirmedByName, 'Aryan (Host)');
+  assert.match(afterHostOnCsk1.feed[0]?.message ?? '', /Aryan \(Host\) updated CSK's Best XI \+ Impact/i);
+
+  // Non-host owner (guestId) CANNOT re-confirm/edit their own locked squad
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(created.roomCode, guestId, {
+        franchiseId: 'CSK',
+        xiIds: [...cskXi1].reverse(),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /already confirmed and locked/i
+  );
+
+  // Host CAN edit & re-save CSK even after it is confirmed (including Impact Sub)
+  const cskXi2 = [...cskXi1].reverse();
+  const cskImpactSub = cskRoster.length > 11 ? cskRoster[11].id : null;
+  const afterHostOnCsk2 = manager.confirmPlayingXI(
+    created.roomCode,
+    hostId,
+    {
+      franchiseId: 'CSK',
+      xiIds: cskXi2,
+      impactBatSecondId: cskImpactSub,
+      impactBowlSecondId: null,
+    },
+    4000
+  );
+  assert.deepEqual(afterHostOnCsk2.confirmedLineups.CSK?.xiIds, cskXi2);
+  assert.equal(afterHostOnCsk2.confirmedLineups.CSK?.impactBatSecondId, cskImpactSub);
+  assert.equal(afterHostOnCsk2.confirmedLineups.CSK?.confirmedByName, 'Aryan (Host)');
+  assert.ok(typeof afterHostOnCsk2.confirmedLineups.CSK?.overallScore === 'number');
+
+  // Host confirms MI, then edits & re-saves MI again
+  const miXi1 = miRoster.slice(0, 11).map((p) => p.id);
+  const miXi2 = [...miXi1].reverse();
+  const afterMi1 = manager.confirmPlayingXI(
+    created.roomCode,
+    hostId,
+    {
+      franchiseId: 'MI',
+      xiIds: miXi1,
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    5000
+  );
+  assert.equal(afterMi1.confirmedLineups.MI?.confirmedByName, 'Aryan');
+
+  const afterMi2 = manager.confirmPlayingXI(
+    created.roomCode,
+    hostId,
+    {
+      franchiseId: 'MI',
+      xiIds: miXi2,
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    6000
+  );
+  assert.deepEqual(afterMi2.confirmedLineups.MI?.xiIds, miXi2);
+  assert.equal(afterMi2.confirmedLineups.MI?.confirmedByName, 'Aryan (Host)');
+  assert.match(afterMi2.feed[0]?.message ?? '', /Aryan \(Host\) updated MI's Best XI \+ Impact/i);
+});
+
 
