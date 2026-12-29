@@ -34,6 +34,16 @@ import type {
 export type { RtmAction };
 
 const DISCONNECT_GRACE_MS = 120_000;
+const COMPLETED_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+interface MemberHistoryEntry {
+  clientId: string;
+  name: string;
+  franchiseId: FranchiseId | null;
+  isSpectator: boolean;
+  wasHost: boolean;
+  leftAtMs: number;
+}
 const CLEANUP_CHECK_INTERVAL_MS = 5_000;
 
 interface InternalRoom {
@@ -65,6 +75,7 @@ interface InternalRoom {
   unsoldIds: string[];
   franchises: Record<FranchiseId, FranchiseState>;
   participants: Map<string, RoomParticipant>;
+  memberHistory: Map<string, MemberHistoryEntry>;
   disconnectedAtByClient: Map<string, number>;
   feed: BidFeedEvent[];
   trades: TradeProposal[];
@@ -266,6 +277,7 @@ export class RoomManager {
       unsoldIds: [],
       franchises,
       participants,
+      memberHistory: new Map<string, MemberHistoryEntry>(),
       disconnectedAtByClient: new Map<string, number>(),
       confirmedLineups: {},
       feed: [
@@ -344,7 +356,7 @@ export class RoomManager {
     let isSpectator = Boolean(params.asSpectator);
     let replacedTakenFranchise: FranchiseId | null = null;
 
-    // Allow an offline owner in this room to immediately reclaim their team across tabs or devices
+    // Allow an offline or previously removed/departed owner to immediately reclaim their exact team
     if (!isSpectator) {
       const offlineMatch = Array.from(room.participants.values()).find(
         (p) =>
@@ -378,6 +390,16 @@ export class RoomManager {
           this.onPublicListChange?.();
           return { clientId: offlineMatch.clientId, snapshot };
         }
+      }
+
+      // Check departed/kicked member history by name so manual rejoins return them to their original seat
+      const historyMatch = this.findMemberHistory(room, {
+        name: cleanName,
+        franchiseId: params.franchiseId,
+      });
+      if (historyMatch && !room.participants.has(historyMatch.clientId)) {
+        const restored = this.restoreFromMemberHistory(room, historyMatch, Date.now());
+        if (restored) return restored;
       }
     }
 
@@ -501,6 +523,160 @@ export class RoomManager {
     return snapshot;
   }
 
+  private findMemberHistory(
+    room: InternalRoom,
+    criteria: { clientId?: string | null; name?: string | null; franchiseId?: FranchiseId | null }
+  ): MemberHistoryEntry | null {
+    if (criteria.clientId) {
+      const byId = room.memberHistory.get(criteria.clientId);
+      if (byId) return byId;
+    }
+    const cleanName = criteria.name?.trim().toLowerCase();
+    if (!cleanName) return null;
+    const candidates = Array.from(room.memberHistory.values())
+      .filter((entry) => entry.name.trim().toLowerCase() === cleanName)
+      .sort((a, b) => b.leftAtMs - a.leftAtMs);
+    if (candidates.length === 0) return null;
+    if (criteria.franchiseId) {
+      const exactTeam = candidates.find((entry) => entry.franchiseId === criteria.franchiseId);
+      if (exactTeam) return exactTeam;
+    }
+    return candidates[0];
+  }
+
+  private restoreFromMemberHistory(
+    room: InternalRoom,
+    entry: MemberHistoryEntry,
+    nowMs: number,
+    options?: { preferredFranchiseId?: FranchiseId | null; preferredAsSpectator?: boolean }
+  ): { clientId: string; snapshot: RoomSnapshot } | null {
+    let assignedFranchise: FranchiseId | null = null;
+    const targetFid = options?.preferredAsSpectator
+      ? null
+      : entry.franchiseId ?? options?.preferredFranchiseId ?? null;
+
+    if (targetFid) {
+      const seat = room.franchises[targetFid];
+      if (seat && (!seat.ownerClientId || seat.isCpu || seat.ownerClientId === entry.clientId)) {
+        seat.ownerClientId = entry.clientId;
+        seat.ownerName = entry.name;
+        seat.isCpu = false;
+        if (room.phase !== 'LOBBY') {
+          seat.hadHumanOwner = true;
+          seat.lastHumanOwnerName = seat.lastHumanOwnerName ?? entry.name;
+        }
+        assignedFranchise = targetFid;
+      }
+    }
+
+    const isSpectator = assignedFranchise === null;
+    const hasActiveHost =
+      room.hostClientId && room.participants.get(room.hostClientId)?.isConnected;
+    const isHost = !hasActiveHost && !isSpectator;
+    if (isHost) {
+      for (const p of room.participants.values()) p.isHost = false;
+      room.hostClientId = entry.clientId;
+    }
+
+    room.participants.set(entry.clientId, {
+      clientId: entry.clientId,
+      name: entry.name,
+      franchiseId: assignedFranchise,
+      isSpectator,
+      isHost,
+      isConnected: true,
+    });
+    room.disconnectedAtByClient.delete(entry.clientId);
+    room.memberHistory.delete(entry.clientId);
+    room.lastActivityAtMs = nowMs;
+
+    const seatLabel = assignedFranchise
+      ? FRANCHISE_MAP[assignedFranchise].shortName
+      : 'Spectator';
+    this.pushFeed(room, {
+      type: 'system',
+      franchiseId: assignedFranchise ?? undefined,
+      message: `${entry.name} rejoined as ${seatLabel} via room link.`,
+    });
+
+    const snapshot = this.toSnapshot(room, nowMs);
+    this.onBroadcast?.(room.roomCode, snapshot);
+    this.onPublicListChange?.();
+    return { clientId: entry.clientId, snapshot };
+  }
+
+  public reclaimByLink(
+    roomCode: string,
+    params: {
+      clientId?: string | null;
+      name?: string | null;
+      franchiseId?: FranchiseId | null;
+      asSpectator?: boolean;
+    },
+    nowMs = Date.now()
+  ): { clientId: string; snapshot: RoomSnapshot } | null {
+    const room = this.rooms.get(roomCode.trim().toUpperCase());
+    if (!room) return null;
+
+    // 1. Live or temporarily disconnected participant by exact clientId
+    if (params.clientId) {
+      const existing = room.participants.get(params.clientId);
+      if (existing) {
+        const snapshot = this.reconnectClient(room.roomCode, existing.clientId, nowMs);
+        if (snapshot) return { clientId: existing.clientId, snapshot };
+      }
+    }
+
+    // 2. Removed/kicked/timed-out/left participant in room member history
+    const historyMatch = this.findMemberHistory(room, {
+      clientId: params.clientId,
+      name: params.name,
+      franchiseId: params.franchiseId,
+    });
+    if (historyMatch && !room.participants.has(historyMatch.clientId)) {
+      return this.restoreFromMemberHistory(room, historyMatch, nowMs, {
+        preferredFranchiseId: params.franchiseId,
+        preferredAsSpectator: params.asSpectator,
+      });
+    }
+
+    // 3. Offline participant in room matching name
+    const cleanName = params.name?.trim().toLowerCase();
+    if (cleanName) {
+      const offlineByName = Array.from(room.participants.values()).find(
+        (p) => !p.isConnected && p.name.trim().toLowerCase() === cleanName
+      );
+      if (offlineByName) {
+        const snapshot = this.reconnectClient(room.roomCode, offlineByName.clientId, nowMs);
+        if (snapshot) return { clientId: offlineByName.clientId, snapshot };
+      }
+    }
+
+    // 4. Fallback if this browser remembers a franchise/name from a played game (e.g. after server reload/restart)
+    if (cleanName && params.franchiseId) {
+      const seat = room.franchises[params.franchiseId];
+      const matchesPlayedOwner =
+        seat?.lastHumanOwnerName?.trim().toLowerCase() === cleanName ||
+        room.confirmedLineups[params.franchiseId]?.confirmedByName
+          ?.replace(/\s*\(Host\)$/i, '')
+          .trim()
+          .toLowerCase() === cleanName;
+      if (seat && matchesPlayedOwner && (!seat.ownerClientId || seat.isCpu)) {
+        const fallbackEntry: MemberHistoryEntry = {
+          clientId: params.clientId || crypto.randomUUID(),
+          name: params.name!.trim(),
+          franchiseId: params.franchiseId,
+          isSpectator: false,
+          wasHost: false,
+          leftAtMs: nowMs,
+        };
+        return this.restoreFromMemberHistory(room, fallbackEntry, nowMs);
+      }
+    }
+
+    return null;
+  }
+
   public disconnectClient(roomCode: string, clientId: string, nowMs = Date.now()): void {
     const room = this.rooms.get(roomCode.trim().toUpperCase());
     if (!room) return;
@@ -533,8 +709,17 @@ export class RoomManager {
   private releaseParticipantFromRoom(
     room: InternalRoom,
     participant: RoomParticipant,
-    feedMessage: string
+    feedMessage: string,
+    nowMs = Date.now()
   ): void {
+    room.memberHistory.set(participant.clientId, {
+      clientId: participant.clientId,
+      name: participant.name,
+      franchiseId: participant.franchiseId,
+      isSpectator: participant.isSpectator,
+      wasHost: Boolean(participant.isHost),
+      leftAtMs: nowMs,
+    });
     if (participant.franchiseId) {
       const f = room.franchises[participant.franchiseId];
       if (f && f.ownerClientId === participant.clientId) {
@@ -611,6 +796,7 @@ export class RoomManager {
       room.franchises[fid].ownerName = `${fid} CPU Rival`;
     }
     room.participants.clear();
+    room.memberHistory.clear();
     room.disconnectedAtByClient.clear();
     room.trades = [];
     room.confirmedLineups = {};
@@ -638,14 +824,14 @@ export class RoomManager {
     if (!participant) return;
 
     room.lastActivityAtMs = nowMs;
-    this.releaseParticipantFromRoom(room, participant, `${participant.name} left the room.`);
+    this.releaseParticipantFromRoom(room, participant, `${participant.name} left the room.`, nowMs);
 
     if (room.participants.size === 0) {
       if (room.isSeededOpen) {
         if (this.seededRoomNeedsReset(room)) {
           this.resetSeededRoom(room, nowMs);
         }
-      } else {
+      } else if (room.phase !== 'COMPLETED') {
         this.rooms.delete(code);
       }
     } else {
@@ -666,7 +852,8 @@ export class RoomManager {
           this.releaseParticipantFromRoom(
             room,
             participant,
-            `${participant.name} timed out and their seat was released.`
+            `${participant.name} timed out and their seat was released.`,
+            nowMs
           );
           roomChanged = true;
         }
@@ -678,7 +865,10 @@ export class RoomManager {
             this.resetSeededRoom(room, nowMs);
             publicListChanged = true;
           }
-        } else {
+        } else if (
+          room.phase !== 'COMPLETED' ||
+          nowMs - room.lastActivityAtMs >= COMPLETED_RETENTION_MS
+        ) {
           this.rooms.delete(code);
           publicListChanged = true;
         }
@@ -1231,6 +1421,7 @@ export class RoomManager {
     }
 
     room.phase = 'LOBBY';
+    room.memberHistory.clear();
     room.playerById = freshPlayerById;
     room.franchises = freshFranchises;
     room.currentPlayerIndex = 0;
@@ -2881,6 +3072,9 @@ export class RoomManager {
     const list: PublicRoomSummary[] = [];
     for (const room of this.rooms.values()) {
       if (room.visibility !== 'public') continue;
+      if (room.phase === 'COMPLETED' && !room.isSeededOpen && room.participants.size === 0) {
+        continue;
+      }
       const host = room.participants.get(room.hostClientId);
       const franchisesTaken = FRANCHISE_IDS.filter(
         (fid) => room.franchises[fid].ownerClientId !== null

@@ -61,6 +61,10 @@ export default function App() {
     sendChat,
     kickParticipant,
     setReady,
+    rejoiningRoomCode,
+    expiredInviteRoomCode,
+    getStoredRoomIdentity,
+    rejoinRoomDirect,
   } = useAuctionSocket();
 
   const [inspectedFranchise, setInspectedFranchise] = useState<FranchiseId | null>(null);
@@ -69,6 +73,7 @@ export default function App() {
   const [showRoomGuide, setShowRoomGuide] = useState(false);
   const [initialHistoryCode, setInitialHistoryCode] = useState<string | null>(null);
   const guideCheckedRoomRef = useRef<string | null>(null);
+  const autoResumedExpiredCodeRef = useRef<string | null>(null);
   const [inviteRoomCode, setInviteRoomCode] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     const raw = new URLSearchParams(window.location.search).get('room')?.trim().toUpperCase();
@@ -125,6 +130,24 @@ export default function App() {
     }
   }, [connected, room, createRoom]);
 
+  // If a played user opens an invite link for a completed room that is no longer in server memory, reopen their saved result page directly
+  useEffect(() => {
+    if (!connected || room || !inviteRoomCode || !expiredInviteRoomCode) return;
+    if (expiredInviteRoomCode !== inviteRoomCode) return;
+    if (autoResumedExpiredCodeRef.current === inviteRoomCode) return;
+    const savedMatch = savedSessions.find(
+      (s) => s.sourceRoomCode?.trim().toUpperCase() === inviteRoomCode
+    );
+    if (savedMatch && savedMatch.savedFromPhase === 'COMPLETED') {
+      autoResumedExpiredCodeRef.current = inviteRoomCode;
+      resumeSavedSession({
+        hostName: savedMatch.myOwnerName?.trim() || 'Auction Player',
+        franchiseId: savedMatch.myFranchiseId ?? null,
+        session: savedMatch,
+      });
+    }
+  }, [connected, room, inviteRoomCode, expiredInviteRoomCode, savedSessions, resumeSavedSession]);
+
   // Auto-open the first-time Room Guide modal when entering a room for new users
   useEffect(() => {
     if (!room || !clientId) {
@@ -172,6 +195,13 @@ export default function App() {
     return map;
   }, [pool, room]);
 
+  const handleLeaveRoom = () => {
+    leaveRoom();
+    if (inviteRoomCode) {
+      dismissInviteScreen();
+    }
+  };
+
   const handleNavigateSection = (section: ActiveNavSection) => {
     if (section === 'history') {
       setInitialHistoryCode(null);
@@ -184,7 +214,7 @@ export default function App() {
     }
     if (section === 'rules') {
       if (room) {
-        leaveRoom();
+        handleLeaveRoom();
       } else if (inviteRoomCode) {
         dismissInviteScreen();
       }
@@ -195,7 +225,7 @@ export default function App() {
     }
     if (section === 'setup') {
       if (room) {
-        leaveRoom();
+        handleLeaveRoom();
       } else if (inviteRoomCode) {
         dismissInviteScreen();
       } else {
@@ -206,7 +236,7 @@ export default function App() {
 
   const handlePrimaryAction = () => {
     if (room) {
-      leaveRoom();
+      handleLeaveRoom();
     } else if (inviteRoomCode) {
       dismissInviteScreen();
     } else {
@@ -231,6 +261,21 @@ export default function App() {
             roomCode={inviteRoomCode}
             connected={connected}
             serverError={error}
+            storedIdentity={getStoredRoomIdentity(inviteRoomCode)}
+            rejoiningDirect={rejoiningRoomCode === inviteRoomCode}
+            savedSessionMatch={
+              savedSessions.find(
+                (s) => s.sourceRoomCode?.trim().toUpperCase() === inviteRoomCode
+              ) ?? null
+            }
+            onRejoinDirect={() => rejoinRoomDirect(inviteRoomCode)}
+            onResumeSavedSession={(session) =>
+              resumeSavedSession({
+                hostName: session.myOwnerName?.trim() || 'Auction Player',
+                franchiseId: session.myFranchiseId ?? null,
+                session,
+              })
+            }
             onJoinRoom={joinRoom}
             onBackHome={dismissInviteScreen}
             onClearError={clearError}

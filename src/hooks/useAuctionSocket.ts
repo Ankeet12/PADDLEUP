@@ -28,6 +28,62 @@ type ServerMessage =
 
 const STORAGE_KEY = 'ipl_auction_session_v1';
 const LAST_SESSION_KEY = 'ipl_auction_last_session_v1';
+const ROOM_IDENTITIES_KEY = 'paddleup_room_identities_v1';
+const MAX_ROOM_IDENTITIES = 30;
+
+export interface StoredRoomIdentity {
+  roomCode: string;
+  clientId: string;
+  name: string;
+  franchiseId: FranchiseId | null;
+  isSpectator: boolean;
+  isHost: boolean;
+  updatedAt: number;
+}
+
+function loadRoomIdentities(): Record<string, StoredRoomIdentity> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(ROOM_IDENTITIES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, StoredRoomIdentity>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function getRoomIdentityFromStorage(roomCode: string): StoredRoomIdentity | null {
+  const code = roomCode.trim().toUpperCase();
+  if (!code) return null;
+  const map = loadRoomIdentities();
+  return map[code] ?? null;
+}
+
+function saveRoomIdentity(snapshot: RoomSnapshot, cid: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const me = snapshot.participants.find((p) => p.clientId === cid);
+    if (!me) return;
+    const code = snapshot.roomCode.trim().toUpperCase();
+    const map = loadRoomIdentities();
+    map[code] = {
+      roomCode: code,
+      clientId: cid,
+      name: me.name,
+      franchiseId: me.franchiseId,
+      isSpectator: me.isSpectator,
+      isHost: Boolean(me.isHost),
+      updatedAt: Date.now(),
+    };
+    const entries = Object.entries(map)
+      .sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
+      .slice(0, MAX_ROOM_IDENTITIES);
+    localStorage.setItem(ROOM_IDENTITIES_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function loadSavedSessions(): SavedAuctionSession[] {
   return loadSavedSessionsFromStorage();
@@ -68,11 +124,14 @@ export function useAuctionSocket() {
     typeof window !== 'undefined' ? loadSavedSessions() : []
   );
   const [lastSavedSession, setLastSavedSession] = useState<SavedAuctionSession | null>(null);
+  const [rejoiningRoomCode, setRejoiningRoomCode] = useState<string | null>(null);
+  const [expiredInviteRoomCode, setExpiredInviteRoomCode] = useState<string | null>(null);
   const lastAutoSaveSigRef = useRef<string>('');
   const pendingResumeSourceCodeRef = useRef<string | null>(null);
   const activeResumeSourceRef = useRef<{ liveRoomCode: string; savedRoomCode: string } | null>(null);
   const roomRef = useRef<RoomSnapshot | null>(null);
   const clientIdRef = useRef<string | null>(null);
+  const inviteReconnectAttemptedRef = useRef<string | null>(null);
 
   useEffect(() => {
     roomRef.current = room;
@@ -132,21 +191,68 @@ export function useAuctionSocket() {
             .toUpperCase();
           const tabRaw = sessionStorage.getItem(STORAGE_KEY);
           const localRaw = !tabRaw ? localStorage.getItem(LAST_SESSION_KEY) : null;
-          const savedRaw = tabRaw ?? localRaw;
-          const onlyIfOffline = !tabRaw && Boolean(localRaw);
-          if (savedRaw) {
-            const saved = JSON.parse(savedRaw) as { roomCode?: string; clientId?: string };
-            const matchesInviteOrNoInvite =
-              !urlRoomCode || saved.roomCode?.trim().toUpperCase() === urlRoomCode;
-            if (saved.roomCode && saved.clientId && matchesInviteOrNoInvite) {
+
+          if (urlRoomCode) {
+            const tabParsed = tabRaw
+              ? (JSON.parse(tabRaw) as { roomCode?: string; clientId?: string })
+              : null;
+            const localParsed = localRaw
+              ? (JSON.parse(localRaw) as { roomCode?: string; clientId?: string })
+              : null;
+            const storedIdentity = getRoomIdentityFromStorage(urlRoomCode);
+            const savedHistory = loadSavedSessions().find(
+              (s) => s.sourceRoomCode?.trim().toUpperCase() === urlRoomCode
+            );
+
+            const matchingClientId =
+              (tabParsed?.roomCode?.trim().toUpperCase() === urlRoomCode
+                ? tabParsed.clientId
+                : null) ??
+              storedIdentity?.clientId ??
+              (localParsed?.roomCode?.trim().toUpperCase() === urlRoomCode
+                ? localParsed.clientId
+                : null) ??
+              savedHistory?.myClientId ??
+              null;
+            const fallbackName = storedIdentity?.name ?? savedHistory?.myOwnerName ?? null;
+            const fallbackFranchiseId =
+              storedIdentity?.franchiseId ?? savedHistory?.myFranchiseId ?? null;
+            const fallbackAsSpectator = storedIdentity?.isSpectator ?? false;
+
+            if (
+              (matchingClientId || fallbackName) &&
+              inviteReconnectAttemptedRef.current !== urlRoomCode
+            ) {
+              inviteReconnectAttemptedRef.current = urlRoomCode;
+              setRejoiningRoomCode(urlRoomCode);
+              setExpiredInviteRoomCode(null);
               ws.send(
                 JSON.stringify({
                   type: 'room:reconnect',
-                  roomCode: saved.roomCode,
-                  clientId: saved.clientId,
-                  ...(onlyIfOffline ? { onlyIfOffline: true } : {}),
+                  roomCode: urlRoomCode,
+                  clientId: matchingClientId ?? '',
+                  fromInviteLink: true,
+                  fallbackName,
+                  fallbackFranchiseId,
+                  fallbackAsSpectator,
                 })
               );
+            }
+          } else {
+            const savedRaw = tabRaw ?? localRaw;
+            const onlyIfOffline = !tabRaw && Boolean(localRaw);
+            if (savedRaw) {
+              const saved = JSON.parse(savedRaw) as { roomCode?: string; clientId?: string };
+              if (saved.roomCode && saved.clientId) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'room:reconnect',
+                    roomCode: saved.roomCode,
+                    clientId: saved.clientId,
+                    ...(onlyIfOffline ? { onlyIfOffline: true } : {}),
+                  })
+                );
+              }
             }
           }
         } catch {
@@ -172,7 +278,10 @@ export function useAuctionSocket() {
             }
             setClientId(msg.clientId);
             setRoom(msg.snapshot);
+            setRejoiningRoomCode(null);
+            setExpiredInviteRoomCode(null);
             setError(null);
+            saveRoomIdentity(msg.snapshot, msg.clientId);
             const sessionPayload = JSON.stringify({
               roomCode: msg.snapshot.roomCode,
               clientId: msg.clientId,
@@ -185,6 +294,9 @@ export function useAuctionSocket() {
             }
           } else if (msg.type === 'room:state') {
             setRoom(msg.snapshot);
+            if (clientIdRef.current) {
+              saveRoomIdentity(msg.snapshot, clientIdRef.current);
+            }
           } else if (msg.type === 'room:exported') {
             const currentRoom = roomRef.current;
             const currentClientId = clientIdRef.current;
@@ -214,8 +326,13 @@ export function useAuctionSocket() {
             triggerJsonDownload(enriched);
           } else if (msg.type === 'room:error') {
             pendingResumeSourceCodeRef.current = null;
+            setRejoiningRoomCode(null);
             setError(msg.message);
           } else if (msg.type === 'room:kicked') {
+            // Keep per-room identity so reopening the same invite link restores their seat if removed by mistake
+            if (roomRef.current && clientIdRef.current) {
+              saveRoomIdentity(roomRef.current, clientIdRef.current);
+            }
             try {
               sessionStorage.removeItem(STORAGE_KEY);
               localStorage.removeItem(LAST_SESSION_KEY);
@@ -225,16 +342,25 @@ export function useAuctionSocket() {
             pendingResumeSourceCodeRef.current = null;
             activeResumeSourceRef.current = null;
             lastAutoSaveSigRef.current = '';
+            setRejoiningRoomCode(null);
             setLastSavedSession(null);
             setClientId(null);
             setRoom(null);
             setError(msg.message);
           } else if (msg.type === 'room:session_expired') {
+            const urlRoomCode = new URLSearchParams(window.location.search)
+              .get('room')
+              ?.trim()
+              .toUpperCase();
             try {
               sessionStorage.removeItem(STORAGE_KEY);
               localStorage.removeItem(LAST_SESSION_KEY);
             } catch {
               // Ignore
+            }
+            setRejoiningRoomCode(null);
+            if (urlRoomCode) {
+              setExpiredInviteRoomCode(urlRoomCode);
             }
             setClientId(null);
             setRoom(null);
@@ -326,17 +452,53 @@ export function useAuctionSocket() {
     }) => {
       pendingResumeSourceCodeRef.current = null;
       activeResumeSourceRef.current = null;
+      setRejoiningRoomCode(null);
       return send({ type: 'room:join', ...params });
     },
     [send]
   );
 
-  const leaveRoom = useCallback(() => {
-    if (roomRef.current && clientIdRef.current && roomRef.current.phase !== 'LOBBY') {
-      const updated = persistSavedSession(
-        toCanonicalSavedSession(roomRef.current, clientIdRef.current, 'auto')
+  const getStoredRoomIdentity = useCallback(
+    (roomCode: string): StoredRoomIdentity | null => getRoomIdentityFromStorage(roomCode),
+    []
+  );
+
+  const rejoinRoomDirect = useCallback(
+    (roomCode: string) => {
+      const code = roomCode.trim().toUpperCase();
+      const storedIdentity = getRoomIdentityFromStorage(code);
+      const savedHistory = loadSavedSessions().find(
+        (s) => s.sourceRoomCode?.trim().toUpperCase() === code
       );
-      setSavedSessions(updated);
+      const clientIdToUse = storedIdentity?.clientId ?? savedHistory?.myClientId ?? '';
+      const fallbackName = storedIdentity?.name ?? savedHistory?.myOwnerName ?? null;
+      const fallbackFranchiseId =
+        storedIdentity?.franchiseId ?? savedHistory?.myFranchiseId ?? null;
+      if (!clientIdToUse && !fallbackName) return false;
+      setRejoiningRoomCode(code);
+      setExpiredInviteRoomCode(null);
+      return send({
+        type: 'room:reconnect',
+        roomCode: code,
+        clientId: clientIdToUse,
+        fromInviteLink: true,
+        fallbackName,
+        fallbackFranchiseId,
+        fallbackAsSpectator: storedIdentity?.isSpectator ?? false,
+      });
+    },
+    [send]
+  );
+
+  const leaveRoom = useCallback(() => {
+    if (roomRef.current && clientIdRef.current) {
+      saveRoomIdentity(roomRef.current, clientIdRef.current);
+      if (roomRef.current.phase !== 'LOBBY') {
+        const updated = persistSavedSession(
+          toCanonicalSavedSession(roomRef.current, clientIdRef.current, 'auto')
+        );
+        setSavedSessions(updated);
+      }
     }
     try {
       sessionStorage.removeItem(STORAGE_KEY);
@@ -347,6 +509,8 @@ export function useAuctionSocket() {
     send({ type: 'room:leave' });
     setRoom(null);
     setClientId(null);
+    setRejoiningRoomCode(null);
+    setExpiredInviteRoomCode(null);
     setError(null);
     setLastSavedSession(null);
     pendingResumeSourceCodeRef.current = null;
@@ -464,6 +628,10 @@ export function useAuctionSocket() {
     error,
     savedSessions,
     lastSavedSession,
+    rejoiningRoomCode,
+    expiredInviteRoomCode,
+    getStoredRoomIdentity,
+    rejoinRoomDirect,
     clearSavedNotice,
     clearError,
     createRoom,

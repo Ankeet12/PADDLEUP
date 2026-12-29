@@ -167,7 +167,16 @@ type ClientIncomingMessage =
       franchiseId: FranchiseId | null;
       asSpectator?: boolean;
     }
-  | { type: 'room:reconnect'; roomCode: string; clientId: string; onlyIfOffline?: boolean }
+  | {
+      type: 'room:reconnect';
+      roomCode: string;
+      clientId: string;
+      onlyIfOffline?: boolean;
+      fromInviteLink?: boolean;
+      fallbackName?: string | null;
+      fallbackFranchiseId?: FranchiseId | null;
+      fallbackAsSpectator?: boolean;
+    }
   | { type: 'room:select_franchise'; franchiseId: FranchiseId | null }
   | { type: 'room:toggle_cpu_fill'; enabled: boolean }
   | { type: 'room:set_timer'; seconds: number }
@@ -493,29 +502,41 @@ async function startServer() {
             break;
           }
           case 'room:reconnect': {
-            const snapshot = roomManager.reconnectClient(
-              msg.roomCode,
-              msg.clientId,
-              Date.now(),
-              { onlyIfOffline: Boolean(msg.onlyIfOffline) }
-            );
+            let resolvedClientId = msg.clientId;
+            let snapshot = msg.fromInviteLink
+              ? null
+              : roomManager.reconnectClient(msg.roomCode, msg.clientId, Date.now(), {
+                  onlyIfOffline: Boolean(msg.onlyIfOffline),
+                });
+            if (!snapshot && (msg.fromInviteLink || !msg.onlyIfOffline)) {
+              const reclaimed = roomManager.reclaimByLink(msg.roomCode, {
+                clientId: msg.clientId,
+                name: msg.fallbackName,
+                franchiseId: msg.fallbackFranchiseId,
+                asSpectator: msg.fallbackAsSpectator,
+              });
+              if (reclaimed) {
+                resolvedClientId = reclaimed.clientId;
+                snapshot = reclaimed.snapshot;
+              }
+            }
             if (snapshot) {
               for (const [otherWs, otherMeta] of socketMetas.entries()) {
                 if (
                   otherWs !== ws &&
                   otherMeta.roomCode === snapshot.roomCode &&
-                  otherMeta.clientId === msg.clientId
+                  otherMeta.clientId === resolvedClientId
                 ) {
                   otherMeta.roomCode = null;
                   otherMeta.clientId = null;
                 }
               }
               meta.roomCode = snapshot.roomCode;
-              meta.clientId = msg.clientId;
+              meta.clientId = resolvedClientId;
               ws.send(
                 JSON.stringify({
                   type: 'room:joined',
-                  clientId: msg.clientId,
+                  clientId: resolvedClientId,
                   snapshot,
                 })
               );

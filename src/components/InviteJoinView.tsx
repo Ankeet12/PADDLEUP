@@ -2,13 +2,19 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { ArrowLeft, Check, Eye, Loader2, Lock, Users } from 'lucide-react';
 import { formatCr, MODE_CONFIG } from '../shared/auctionRules';
 import { FRANCHISE_MAP } from '../shared/franchises';
-import type { FranchiseId, RoomInvitePreview } from '../shared/types';
+import type { FranchiseId, RoomInvitePreview, SavedAuctionSession } from '../shared/types';
+import type { StoredRoomIdentity } from '../hooks/useAuctionSocket';
 import { FranchiseCrest } from './FranchiseCrest';
 
 interface InviteJoinViewProps {
   roomCode: string;
   connected: boolean;
   serverError: string | null;
+  storedIdentity?: StoredRoomIdentity | null;
+  rejoiningDirect?: boolean;
+  savedSessionMatch?: SavedAuctionSession | null;
+  onRejoinDirect?: () => void;
+  onResumeSavedSession?: (session: SavedAuctionSession) => void;
   onJoinRoom: (params: {
     roomCode: string;
     name: string;
@@ -32,6 +38,11 @@ export function InviteJoinView({
   roomCode,
   connected,
   serverError,
+  storedIdentity = null,
+  rejoiningDirect = false,
+  savedSessionMatch = null,
+  onRejoinDirect,
+  onResumeSavedSession,
   onJoinRoom,
   onBackHome,
   onClearError,
@@ -39,7 +50,7 @@ export function InviteJoinView({
   const [preview, setPreview] = useState<RoomInvitePreview | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFoundError, setNotFoundError] = useState<string | null>(null);
-  const [name, setName] = useState('');
+  const [name, setName] = useState(() => storedIdentity?.name ?? '');
   const [selectedFranchise, setSelectedFranchise] = useState<FranchiseId | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
 
@@ -157,7 +168,24 @@ export function InviteJoinView({
         Back to Home Screen
       </button>
 
-      {loading ? (
+      {rejoiningDirect ? (
+        <div
+          data-testid="invite-rejoining-state"
+          className="flex flex-col items-center justify-center rounded-2xl border border-amber-500/40 bg-[#131C2E] px-6 py-16 text-center"
+        >
+          <Loader2 className="h-8 w-8 animate-spin text-amber-400" />
+          <p className="mt-3 text-base font-bold text-white">
+            Returning to Room {roomCode}
+            {storedIdentity?.franchiseId
+              ? ` as ${FRANCHISE_MAP[storedIdentity.franchiseId].shortName}`
+              : ''}
+            …
+          </p>
+          <p className="mt-1 text-xs text-slate-400">
+            Restoring your exact team seat and room state directly.
+          </p>
+        </div>
+      ) : loading ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-800 bg-[#131C2E] px-6 py-16 text-center">
           <Loader2 className="h-8 w-8 animate-spin text-amber-400" />
           <p className="mt-3 text-sm font-semibold text-white">Loading room {roomCode}…</p>
@@ -175,24 +203,73 @@ export function InviteJoinView({
             className="mt-2 text-2xl font-extrabold text-white"
             style={{ fontFamily: 'var(--font-display)' }}
           >
-            Room Not Available
+            {savedSessionMatch ? 'Saved Game Found' : 'Room Not Available'}
           </h1>
           <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-slate-400">
-            {notFoundError ?? 'This room could not be found.'}
+            {savedSessionMatch
+              ? `The live room closed, but your browser still has the saved ${
+                  savedSessionMatch.savedFromPhase === 'COMPLETED' ? 'final results' : 'session'
+                } for Room ${roomCode}.`
+              : notFoundError ?? 'This room could not be found.'}
           </p>
-          <button
-            type="button"
-            onClick={onBackHome}
-            className="mt-6 cursor-pointer rounded-lg bg-amber-500 px-5 py-2.5 text-xs font-bold text-slate-950 transition-colors hover:bg-amber-400"
-          >
-            Go to Home Screen
-          </button>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            {savedSessionMatch && onResumeSavedSession && (
+              <button
+                type="button"
+                data-testid="invite-resume-saved-btn"
+                onClick={() => onResumeSavedSession(savedSessionMatch)}
+                className="cursor-pointer rounded-lg bg-amber-500 px-5 py-2.5 text-xs font-bold text-slate-950 transition-colors hover:bg-amber-400"
+              >
+                {savedSessionMatch.savedFromPhase === 'COMPLETED'
+                  ? 'Open Final Results Directly'
+                  : 'Reopen Saved Session'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onBackHome}
+              className="cursor-pointer rounded-lg border border-slate-700 bg-[#0B111E] px-5 py-2.5 text-xs font-bold text-slate-200 transition-colors hover:border-slate-500 hover:text-white"
+            >
+              Go to Home Screen
+            </button>
+          </div>
         </div>
       ) : (
         <form
           onSubmit={handleJoinOwner}
           className="rounded-2xl border border-slate-800 bg-[#131C2E] p-6 shadow-2xl sm:p-8"
         >
+          {storedIdentity && onRejoinDirect && (
+            <div
+              data-testid="invite-direct-rejoin-banner"
+              className="mb-5 flex flex-col gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div>
+                <p className="text-xs font-bold text-emerald-300">
+                  Welcome back, {storedIdentity.name}!
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-300">
+                  Rejoin your original{' '}
+                  {storedIdentity.franchiseId
+                    ? FRANCHISE_MAP[storedIdentity.franchiseId].name
+                    : 'Spectator'}{' '}
+                  seat directly without picking a new team.
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="invite-direct-rejoin-btn"
+                disabled={!connected}
+                onClick={onRejoinDirect}
+                className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-lg bg-emerald-500 px-4 py-2 text-xs font-extrabold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-45"
+              >
+                Rejoin{' '}
+                {storedIdentity.franchiseId
+                  ? FRANCHISE_MAP[storedIdentity.franchiseId].shortName
+                  : 'Room'}
+              </button>
+            </div>
+          )}
           {/* Room Header */}
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800 pb-5">
             <div>
@@ -340,7 +417,7 @@ export function InviteJoinView({
               className="inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0B111E] px-4 py-3 text-xs font-semibold text-slate-200 transition-colors hover:border-slate-500 hover:text-white disabled:opacity-45"
             >
               <Eye className="h-3.5 w-3.5" />
-              Watch as Spectator
+              {preview.phase === 'COMPLETED' ? 'View Results' : 'Watch as Spectator'}
             </button>
           </div>
         </form>

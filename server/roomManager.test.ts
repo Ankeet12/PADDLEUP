@@ -1496,3 +1496,109 @@ test('Host can customize final Best Playing XI for offline/departed/resumed huma
     /Only this franchise owner or the host/i
   );
 });
+
+test('reclaimByLink restores exact seat after accidental kick and preserves COMPLETED rooms for 24h', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'Aryan',
+    mode: 'mini_2027',
+    visibility: 'public',
+    franchiseId: 'MI',
+  });
+  const { clientId: rohitId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Rohit',
+    franchiseId: 'CSK',
+  });
+
+  manager.startAuction(created.roomCode, hostId, 1000);
+
+  // Host kicks Rohit by mistake mid-auction
+  manager.kickParticipant(created.roomCode, hostId, rohitId, 2000);
+  const afterKick = manager.getSnapshot(created.roomCode)!;
+  assert.equal(afterKick.participants.some((p) => p.clientId === rohitId), false);
+  assert.equal(afterKick.franchises.CSK.ownerClientId, null);
+
+  // Rohit clicks the same room link -> immediately gets exact CSK seat & clientId back
+  const reclaimedMid = manager.reclaimByLink(
+    created.roomCode,
+    {
+      clientId: rohitId,
+      name: 'Rohit',
+      franchiseId: 'CSK',
+    },
+    3000
+  );
+  assert.ok(reclaimedMid);
+  assert.equal(reclaimedMid.clientId, rohitId);
+  assert.equal(reclaimedMid.snapshot.franchises.CSK.ownerClientId, rohitId);
+  assert.equal(reclaimedMid.snapshot.franchises.CSK.isCpu, false);
+
+  // Even after timeout release & manual join by name, Rohit still restores CSK directly
+  manager.disconnectClient(created.roomCode, rohitId, 4000);
+  manager.cleanupIdleRooms(130_000);
+  const joinedByName = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Rohit',
+    franchiseId: 'RCB', // even if UI suggested another team
+  });
+  assert.equal(joinedByName.clientId, rohitId);
+  assert.equal(joinedByName.snapshot.franchises.CSK.ownerClientId, rohitId);
+
+  // Auction ends, both players confirm/leave the COMPLETED room
+  const completed = manager.endAuction(created.roomCode, hostId, 140_000);
+  const cskRoster = completed.franchises.CSK.retainedPlayers;
+  manager.confirmPlayingXI(
+    created.roomCode,
+    rohitId,
+    {
+      franchiseId: 'CSK',
+      xiIds: cskRoster.slice(0, Math.min(11, cskRoster.length)).map((p) => p.id),
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    145_000
+  );
+  manager.leaveRoom(created.roomCode, rohitId, 150_000);
+  manager.leaveRoom(created.roomCode, hostId, 155_000);
+
+  // Empty COMPLETED room is hidden from Public Rooms, yet retained on server for 24h
+  assert.equal(manager.getPublicRooms().length, 0);
+  assert.equal(manager.getSnapshot(created.roomCode)?.phase, 'COMPLETED');
+
+  // Later, Rohit opens the same room link -> lands directly on COMPLETED results with CSK + confirmed lineup intact
+  const reclaimedCompleted = manager.reclaimByLink(
+    created.roomCode,
+    {
+      clientId: rohitId,
+      name: 'Rohit',
+      franchiseId: 'CSK',
+    },
+    200_000
+  );
+  assert.ok(reclaimedCompleted);
+  assert.equal(reclaimedCompleted.snapshot.phase, 'COMPLETED');
+  assert.equal(reclaimedCompleted.snapshot.franchises.CSK.ownerClientId, rohitId);
+  assert.equal(reclaimedCompleted.snapshot.confirmedLineups.CSK?.confirmedByName, 'Rohit');
+
+  // Host also comes back -> regains MI + host status
+  manager.leaveRoom(created.roomCode, rohitId, 205_000);
+  const hostReclaimed = manager.reclaimByLink(
+    created.roomCode,
+    {
+      clientId: hostId,
+      name: 'Aryan',
+      franchiseId: 'MI',
+    },
+    210_000
+  );
+  assert.ok(hostReclaimed);
+  assert.equal(hostReclaimed.snapshot.hostClientId, hostId);
+  assert.equal(hostReclaimed.snapshot.franchises.MI.ownerClientId, hostId);
+
+  // After 24h idle with 0 participants, COMPLETED room is cleaned up
+  manager.leaveRoom(created.roomCode, hostId, 215_000);
+  manager.cleanupIdleRooms(215_000 + 24 * 60 * 60 * 1000 + 1000);
+  assert.equal(manager.getSnapshot(created.roomCode), null);
+});
+
