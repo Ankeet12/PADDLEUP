@@ -977,16 +977,25 @@ export function LiveAuctionView({
               </h2>
               {isHost && (
                 <p className="mt-0.5 text-xs text-slate-400">
-                  As host, you can customize any live user&apos;s final Best Playing XI &amp;
-                  Impact Subs (#12 / #13) before or after they confirm.
+                  As host, you can customize any player&apos;s final Best Playing XI &amp; Impact
+                  Subs (#12 / #13) before or after they confirm—even if they&apos;ve gone offline.
                 </p>
               )}
             </div>
             <div className="grid grid-cols-5 gap-1.5 sm:grid-cols-10">
               {FRANCHISES.map((f) => {
-                const isLocked = Boolean(room.confirmedLineups?.[f.id]);
+                const confirmed = room.confirmedLineups?.[f.id];
+                const isLocked = Boolean(confirmed);
                 const fState = room.franchises[f.id];
-                const isHumanTeam = !fState.isCpu && Boolean(fState.ownerClientId);
+                const isHumanTeam = confirmed
+                  ? !confirmed.isCpuAuto
+                  : Boolean(fState.hadHumanOwner || (!fState.isCpu && fState.ownerClientId));
+                const tabOwnerLabel =
+                  fState.lastHumanOwnerName ??
+                  (!fState.isCpu && fState.ownerClientId ? fState.ownerName : null) ??
+                  (confirmed && !confirmed.isCpuAuto
+                    ? confirmed.confirmedByName.replace(/\s*\(Host\)$/i, '')
+                    : fState.ownerName);
                 return (
                   <button
                     key={f.id}
@@ -994,7 +1003,7 @@ export function LiveAuctionView({
                     data-testid={`xi-tab-${f.id}`}
                     title={
                       isHumanTeam && isHost
-                        ? `${f.shortName} (${fState.ownerName} — Host can customize)`
+                        ? `${f.shortName} (${tabOwnerLabel ?? 'Player'} — Host can customize)`
                         : f.name
                     }
                     onClick={() => setXiFranchiseId(f.id)}
@@ -1014,20 +1023,33 @@ export function LiveAuctionView({
             </div>
           </div>
           {(() => {
-            const isActiveHumanTeam =
-              !activeXiFranchiseState.isCpu && Boolean(activeXiFranchiseState.ownerClientId);
+            const activeConfirmed = room.confirmedLineups?.[xiFranchiseId] ?? null;
+            const isActiveHumanTeam = activeConfirmed
+              ? !activeConfirmed.isCpuAuto
+              : Boolean(
+                  activeXiFranchiseState.hadHumanOwner ||
+                    (!activeXiFranchiseState.isCpu && activeXiFranchiseState.ownerClientId)
+                );
+            const activeOwnerLabel =
+              activeXiFranchiseState.lastHumanOwnerName ??
+              (!activeXiFranchiseState.isCpu && activeXiFranchiseState.ownerClientId
+                ? activeXiFranchiseState.ownerName
+                : null) ??
+              (activeConfirmed && !activeConfirmed.isCpuAuto
+                ? activeConfirmed.confirmedByName.replace(/\s*\(Host\)$/i, '')
+                : activeXiFranchiseState.ownerName);
             return (
               <PlayingXIBuilder
                 franchiseId={xiFranchiseId}
                 roster={activeXiRoster}
                 storageKey={`room:${room.roomCode}`}
-                remoteConfirmed={room.confirmedLineups?.[xiFranchiseId] ?? null}
+                remoteConfirmed={activeConfirmed}
                 canEdit={Boolean(
                   (!me?.isSpectator && me?.franchiseId === xiFranchiseId) ||
                     (isHost && isActiveHumanTeam)
                 )}
                 canCustomizeConfirmed={Boolean(isHost && isActiveHumanTeam)}
-                ownerLabel={activeXiFranchiseState.ownerName}
+                ownerLabel={activeOwnerLabel}
                 onConfirm={(payload) =>
                   onConfirmLineup({
                     franchiseId: xiFranchiseId,

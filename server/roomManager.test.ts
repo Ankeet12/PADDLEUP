@@ -1360,4 +1360,139 @@ test('Host can customize any live user final Best Playing XI + Impact Subs befor
   assert.match(afterMi2.feed[0]?.message ?? '', /Aryan \(Host\) updated MI's Best XI \+ Impact/i);
 });
 
+test('Host can customize final Best Playing XI for offline/departed/resumed human players while never-played CPU teams stay locked', () => {
+  const manager = new RoomManager({ seedPublicRooms: false });
+  const { clientId: hostId, snapshot: created } = manager.createRoom({
+    hostName: 'Aryan',
+    mode: 'mini_2027',
+    visibility: 'private',
+    franchiseId: 'MI',
+  });
+  const { clientId: raghavId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Raghav',
+    franchiseId: 'RCB',
+  });
+  const { clientId: karanId } = manager.joinRoom({
+    roomCode: created.roomCode,
+    name: 'Karan',
+    franchiseId: 'CSK',
+  });
 
+  manager.startAuction(created.roomCode, hostId, 1000);
+
+  // Karan plays mid-auction then leaves BEFORE auction ends
+  manager.leaveRoom(created.roomCode, karanId, 1500);
+
+  const completed = manager.endAuction(created.roomCode, hostId, 2000);
+
+  // CSK was played by Karan -> NOT CPU auto-confirmed
+  assert.equal(completed.franchises.CSK.hadHumanOwner, true);
+  assert.equal(completed.franchises.CSK.lastHumanOwnerName, 'Karan');
+  assert.equal(completed.confirmedLineups.CSK, undefined);
+
+  // GT was never played by a human -> CPU auto-confirmed and locked
+  assert.equal(completed.confirmedLineups.GT?.isCpuAuto, true);
+  const gtRoster = completed.franchises.GT.retainedPlayers;
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(created.roomCode, hostId, {
+        franchiseId: 'GT',
+        xiIds: gtRoster.map((p) => p.id),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /Only this franchise owner or the host/i
+  );
+
+  // Raghav confirms RCB, then leaves / goes offline completely
+  const rcbRoster = completed.franchises.RCB.retainedPlayers;
+  const rcbXi1 = rcbRoster.slice(0, Math.min(11, rcbRoster.length)).map((p) => p.id);
+  const afterRaghavConfirm = manager.confirmPlayingXI(
+    created.roomCode,
+    raghavId,
+    {
+      franchiseId: 'RCB',
+      xiIds: rcbXi1,
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    2500
+  );
+  assert.equal(afterRaghavConfirm.confirmedLineups.RCB?.confirmedByName, 'Raghav');
+  assert.equal(afterRaghavConfirm.confirmedLineups.RCB?.isCpuAuto, false);
+
+  manager.leaveRoom(created.roomCode, raghavId, 3000);
+
+  // Even though Raghav is now offline (ownerClientId === null, isCpu === true), host CAN edit RCB
+  const rcbXi2 = [...rcbXi1].reverse();
+  const afterHostOnOfflineRcb = manager.confirmPlayingXI(
+    created.roomCode,
+    hostId,
+    {
+      franchiseId: 'RCB',
+      xiIds: rcbXi2,
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    3500
+  );
+  assert.deepEqual(afterHostOnOfflineRcb.confirmedLineups.RCB?.xiIds, rcbXi2);
+  assert.equal(afterHostOnOfflineRcb.confirmedLineups.RCB?.confirmedByName, 'Aryan (Host)');
+  assert.equal(afterHostOnOfflineRcb.confirmedLineups.RCB?.isCpuAuto, false);
+
+  // Host CAN also customize & confirm Karan's departed CSK squad
+  const cskRoster = completed.franchises.CSK.retainedPlayers;
+  const cskXi = cskRoster.slice(0, Math.min(11, cskRoster.length)).map((p) => p.id);
+  const afterHostOnOfflineCsk = manager.confirmPlayingXI(
+    created.roomCode,
+    hostId,
+    {
+      franchiseId: 'CSK',
+      xiIds: cskXi,
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    4000
+  );
+  assert.deepEqual(afterHostOnOfflineCsk.confirmedLineups.CSK?.xiIds, cskXi);
+  assert.equal(afterHostOnOfflineCsk.confirmedLineups.CSK?.confirmedByName, 'Aryan (Host)');
+
+  // Export & resume saved COMPLETED session: host STILL can edit offline Raghav's RCB & Karan's CSK
+  const exported = manager.exportRoomSession(created.roomCode, hostId, 4500);
+  const { clientId: resumedHostId, snapshot: resumed } = manager.resumeSavedSession({
+    hostName: 'Aryan',
+    franchiseId: 'MI',
+    session: exported,
+  });
+  assert.equal(resumed.franchises.RCB.hadHumanOwner, true);
+  assert.equal(resumed.franchises.RCB.lastHumanOwnerName, 'Raghav');
+  assert.equal(resumed.franchises.CSK.hadHumanOwner, true);
+  assert.equal(resumed.franchises.CSK.lastHumanOwnerName, 'Karan');
+
+  const afterResumeEdit = manager.confirmPlayingXI(
+    resumed.roomCode,
+    resumedHostId,
+    {
+      franchiseId: 'RCB',
+      xiIds: rcbXi1,
+      impactBatSecondId: null,
+      impactBowlSecondId: null,
+    },
+    5000
+  );
+  assert.deepEqual(afterResumeEdit.confirmedLineups.RCB?.xiIds, rcbXi1);
+  assert.equal(afterResumeEdit.confirmedLineups.RCB?.confirmedByName, 'Aryan (Host)');
+
+  // Never-played CPU team GT stays locked even after resume
+  assert.throws(
+    () =>
+      manager.confirmPlayingXI(resumed.roomCode, resumedHostId, {
+        franchiseId: 'GT',
+        xiIds: gtRoster.map((p) => p.id),
+        impactBatSecondId: null,
+        impactBowlSecondId: null,
+      }),
+    /Only this franchise owner or the host/i
+  );
+});

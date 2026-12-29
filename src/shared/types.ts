@@ -78,6 +78,8 @@ export interface FranchiseState {
   maxSquad: number;
   maxOverseas: number;
   rtmCardsRemaining: number;
+  hadHumanOwner?: boolean;
+  lastHumanOwnerName?: string | null;
 }
 
 export interface RoomParticipant {
@@ -257,6 +259,8 @@ export interface SavedAuctionSession {
       franchiseId: FranchiseId;
       isCpu: boolean;
       ownerLabel: string | null;
+      hadHumanOwner?: boolean;
+      lastHumanOwnerName?: string | null;
       initialPurseCr: number;
       purseRemainingCr: number;
       boughtPlayers: SoldRecord[];

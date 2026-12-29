@@ -392,6 +392,10 @@ export class RoomManager {
         target.ownerClientId = clientId;
         target.ownerName = cleanName;
         target.isCpu = false;
+        if (room.phase !== 'LOBBY') {
+          target.hadHumanOwner = true;
+          target.lastHumanOwnerName = cleanName;
+        }
         assignedFranchise = params.franchiseId;
       } else {
         // Auto-assign an open or CPU-controlled franchise if the chosen team is already taken
@@ -406,6 +410,10 @@ export class RoomManager {
         room.franchises[fallbackFid].ownerClientId = clientId;
         room.franchises[fallbackFid].ownerName = cleanName;
         room.franchises[fallbackFid].isCpu = false;
+        if (room.phase !== 'LOBBY') {
+          room.franchises[fallbackFid].hadHumanOwner = true;
+          room.franchises[fallbackFid].lastHumanOwnerName = cleanName;
+        }
         assignedFranchise = fallbackFid;
         replacedTakenFranchise = params.franchiseId;
       }
@@ -418,6 +426,10 @@ export class RoomManager {
         room.franchises[openFid].ownerClientId = clientId;
         room.franchises[openFid].ownerName = cleanName;
         room.franchises[openFid].isCpu = false;
+        if (room.phase !== 'LOBBY') {
+          room.franchises[openFid].hadHumanOwner = true;
+          room.franchises[openFid].lastHumanOwnerName = cleanName;
+        }
         assignedFranchise = openFid;
       } else {
         isSpectator = true;
@@ -526,6 +538,10 @@ export class RoomManager {
     if (participant.franchiseId) {
       const f = room.franchises[participant.franchiseId];
       if (f && f.ownerClientId === participant.clientId) {
+        if (room.phase !== 'LOBBY') {
+          f.hadHumanOwner = true;
+          f.lastHumanOwnerName = f.lastHumanOwnerName ?? participant.name;
+        }
         f.ownerClientId = null;
         if (room.cpuAutoFill) {
           f.isCpu = true;
@@ -717,6 +733,10 @@ export class RoomManager {
       next.ownerClientId = clientId;
       next.ownerName = participant.name;
       next.isCpu = false;
+      if (room.phase !== 'LOBBY') {
+        next.hadHumanOwner = true;
+        next.lastHumanOwnerName = participant.name;
+      }
       participant.franchiseId = franchiseId;
       participant.isSpectator = false;
     } else {
@@ -881,6 +901,13 @@ export class RoomManager {
     }
 
     room.phase = 'LIVE';
+    for (const fid of FRANCHISE_IDS) {
+      const f = room.franchises[fid];
+      if (!f.isCpu && f.ownerClientId) {
+        f.hadHumanOwner = true;
+        f.lastHumanOwnerName = f.ownerName;
+      }
+    }
     room.currentPlayerIndex = 0;
     room.currentBidCr = null;
     room.highestBidderFranchiseId = null;
@@ -1545,6 +1572,9 @@ export class RoomManager {
         franchiseId: fid,
         isCpu: f.isCpu,
         ownerLabel: f.ownerName,
+        hadHumanOwner: Boolean(f.hadHumanOwner || (!f.isCpu && f.ownerClientId)),
+        lastHumanOwnerName:
+          f.lastHumanOwnerName ?? (!f.isCpu && f.ownerClientId ? f.ownerName : null),
         initialPurseCr: f.initialPurseCr,
         purseRemainingCr: f.purseRemainingCr,
         boughtPlayers: [...f.boughtPlayers],
@@ -1640,6 +1670,19 @@ export class RoomManager {
       target.maxOverseas = savedF.maxOverseas ?? room.maxOverseas;
       target.rtmCardsRemaining = savedF.rtmCardsRemaining ?? room.rtmCardsPerTeam;
       if (fid !== params.franchiseId) {
+        const confirmed = s.confirmedLineups?.[fid];
+        const savedHumanPlayed = Boolean(
+          savedF.hadHumanOwner ||
+            (confirmed && !confirmed.isCpuAuto) ||
+            (!savedF.isCpu && savedF.ownerLabel)
+        );
+        target.hadHumanOwner = savedHumanPlayed;
+        target.lastHumanOwnerName =
+          savedF.lastHumanOwnerName ??
+          (!savedF.isCpu && savedF.ownerLabel ? savedF.ownerLabel : null) ??
+          (confirmed && !confirmed.isCpuAuto
+            ? confirmed.confirmedByName.replace(/\s*\(Host\)$/i, '')
+            : null);
         if (savedF.isCpu) {
           target.isCpu = true;
           target.ownerName = savedF.ownerLabel ?? `${fid} CPU Rival`;
@@ -1803,13 +1846,13 @@ export class RoomManager {
     if (!franchise) {
       throw new Error('Franchise not found.');
     }
-    const isHumanOwned = !franchise.isCpu && Boolean(franchise.ownerClientId);
-    const isHostOnLiveUser = room.hostClientId === clientId && isHumanOwned;
+    const isHumanPlayed = this.isHumanPlayedFranchise(room, payload.franchiseId);
+    const isHostOnPlayedUser = room.hostClientId === clientId && isHumanPlayed;
     const isOwner = !participant.isSpectator && participant.franchiseId === payload.franchiseId;
-    if (!isOwner && !isHostOnLiveUser) {
+    if (!isOwner && !isHostOnPlayedUser) {
       throw new Error('Only this franchise owner or the host can confirm its Playing XI.');
     }
-    if (room.confirmedLineups[payload.franchiseId] && !isHostOnLiveUser) {
+    if (room.confirmedLineups[payload.franchiseId] && !isHostOnPlayedUser) {
       throw new Error('This franchise lineup is already confirmed and locked.');
     }
 
@@ -1865,7 +1908,7 @@ export class RoomManager {
     const report = ratePlayingXI(xiPlayers, impactBat, impactBowl, roster);
 
     const wasAlreadyConfirmed = Boolean(room.confirmedLineups[payload.franchiseId]);
-    const isHostOverride = isHostOnLiveUser && (!isOwner || wasAlreadyConfirmed);
+    const isHostOverride = isHostOnPlayedUser && (!isOwner || wasAlreadyConfirmed);
 
     room.confirmedLineups[payload.franchiseId] = {
       franchiseId: payload.franchiseId,
@@ -1909,11 +1952,27 @@ export class RoomManager {
     return [...f.retainedPlayers, ...bought];
   }
 
+  private isHumanPlayedFranchise(room: InternalRoom, franchiseId: FranchiseId): boolean {
+    const franchise = room.franchises[franchiseId];
+    if (!franchise) return false;
+    const confirmed = room.confirmedLineups[franchiseId];
+    if (confirmed && !confirmed.isCpuAuto) return true;
+    if (
+      confirmed &&
+      confirmed.isCpuAuto &&
+      !franchise.hadHumanOwner &&
+      (franchise.isCpu || !franchise.ownerClientId)
+    ) {
+      return false;
+    }
+    return Boolean(franchise.hadHumanOwner) || (!franchise.isCpu && Boolean(franchise.ownerClientId));
+  }
+
   private autoConfirmCpuLineups(room: InternalRoom, nowMs: number): void {
     for (const fid of FRANCHISE_IDS) {
       if (room.confirmedLineups[fid]) continue;
       const franchise = room.franchises[fid];
-      if (!franchise.isCpu || franchise.ownerClientId) continue;
+      if (!franchise.isCpu || franchise.ownerClientId || franchise.hadHumanOwner) continue;
       const roster = this.getFranchiseRoster(room, fid);
       if (roster.length === 0) continue;
 
